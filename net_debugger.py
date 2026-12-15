@@ -469,7 +469,7 @@ def guess_device_type(ip, mac, name):
 
 def resolve_name(ip):
     """反查主机名：先 NetBIOS（电脑名），再反向 DNS。返回名称或空串。"""
-    nb = _run_cmd(['nbtstat', '-A', ip], timeout=3)
+    nb = _run_cmd(['nbtstat', '-A', ip], timeout=1)
     for line in nb.splitlines():
         if '<00>' in line:
             parts = line.split()
@@ -565,23 +565,34 @@ def scan_subnet(cidr, progress_cb=None, stop_evt=None):
     # 只认 ping -S 物理网卡的结果，避免把离线设备误报成在线。
     # MAC 仍从 ARP 表取，仅用于给已确认在线的 IP 标注厂商。
 
-    # 反查名称（只针对在线的，并发）；离线 IP 不反查，省时间也避免伪造名称
-    online_ips = [ip for ip, r in results.items() if r['online']]
-    def do_name(ip):
-        if stop_evt is not None and stop_evt.is_set():
-            return ip, ''
-        return ip, resolve_name(ip)
-    with ThreadPoolExecutor(max_workers=16) as ex:
-        for ip, name in ex.map(do_name, online_ips):
-            if stop_evt is not None and stop_evt.is_set():
-                break
-            results[ip]['name'] = name
-            results[ip]['devtype'] = guess_device_type(ip, results[ip]['mac'], name)
-            if progress_cb:
-                progress_cb(('row', dict(results[ip])))   # 同 ip 覆盖更新
-
+    # ping 结果已全部回调，先通知界面"扫描完成"——不等名称反查。
     if progress_cb:
         progress_cb(('done', len(results)))
+
+    # 名称反查放独立后台线程：nbtstat 单台可耗 3~5s，同步做会拖慢整轮扫描。
+    # 这里异步补，补到谁就回调更新谁，界面先出结果、名称随后逐个填上。
+    online_ips = [ip for ip, r in results.items() if r['online']]
+    if not online_ips:
+        return
+
+    def name_worker():
+        def do_name(ip):
+            if stop_evt is not None and stop_evt.is_set():
+                return ip, ''
+            return ip, resolve_name(ip)
+        with ThreadPoolExecutor(max_workers=32) as ex:
+            for ip, name in ex.map(do_name, online_ips):
+                if stop_evt is not None and stop_evt.is_set():
+                    break
+                results[ip]['name'] = name
+                results[ip]['devtype'] = guess_device_type(
+                    ip, results[ip]['mac'], name)
+                if progress_cb:
+                    progress_cb(('row', dict(results[ip])))   # 同 ip 覆盖更新
+        if progress_cb:
+            progress_cb(('names_done', len(online_ips)))
+
+    threading.Thread(target=name_worker, daemon=True).start()
 
 
 # ==================== 日志 ====================
@@ -1313,7 +1324,9 @@ class IPScannerWindow:
             elif kind == 'row':
                 self._set_row(msg[1])
             elif kind == 'done':
-                self.progress_var.set('完成，在线 %d 台' % msg[1])
+                self.progress_var.set('扫描完成，在线 %d 台；名称后台补全中…' % msg[1])
+            elif kind == 'names_done':
+                self.progress_var.set('扫描完成，名称已补全 %d 台' % msg[1])
             elif kind == 'error':
                 self.progress_var.set(msg[1])
             elif kind == 'finish':
