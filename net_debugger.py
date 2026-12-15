@@ -549,15 +549,16 @@ def scan_subnet(cidr, progress_cb=None, stop_evt=None):
             if stop_evt is not None and stop_evt.is_set():
                 break
             # 在线和离线都记录并回调：用户要能看出哪些 IP 空闲、哪些被占用
+            # MAC 只给在线的取：ARP 表是历史缓存，离线 IP 的旧 MAC 会误导（看着像有人用）
             row = dict(ip=ip, online=bool(online), latency=latency,
-                       mac=arp.get(ip, ''), name='', devtype='')
+                       mac=(arp.get(ip, '') if online else ''), name='', devtype='')
             results[ip] = row
             if progress_cb:
                 progress_cb(('row', dict(row)))
 
     arp.update(read_arp_table())   # ping 后系统已刷新 ARP 缓存
-    for row in results.values():   # 用刷新后的 ARP 表补 MAC
-        if not row['mac']:
+    for row in results.values():   # 用刷新后的 ARP 表补 MAC（仅在线行）
+        if row['online'] and not row['mac']:
             row['mac'] = arp.get(row['ip'], '')
 
     # 注意：不用 ARP 表补全"禁 ping 设备"。ARP 缓存会保留大量已离线主机的旧 MAC
