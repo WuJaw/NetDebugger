@@ -548,12 +548,12 @@ def scan_subnet(cidr, progress_cb=None, stop_evt=None):
                 progress_cb(('progress', done, len(hosts)))
             if stop_evt is not None and stop_evt.is_set():
                 break
-            if online:
-                row = dict(ip=ip, online=True, latency=latency,
-                           mac=arp.get(ip, ''), name='', devtype='')
-                results[ip] = row
-                if progress_cb:
-                    progress_cb(('row', dict(row)))
+            # 在线和离线都记录并回调：用户要能看出哪些 IP 空闲、哪些被占用
+            row = dict(ip=ip, online=bool(online), latency=latency,
+                       mac=arp.get(ip, ''), name='', devtype='')
+            results[ip] = row
+            if progress_cb:
+                progress_cb(('row', dict(row)))
 
     arp.update(read_arp_table())   # ping 后系统已刷新 ARP 缓存
     for row in results.values():   # 用刷新后的 ARP 表补 MAC
@@ -565,8 +565,8 @@ def scan_subnet(cidr, progress_cb=None, stop_evt=None):
     # 只认 ping -S 物理网卡的结果，避免把离线设备误报成在线。
     # MAC 仍从 ARP 表取，仅用于给已确认在线的 IP 标注厂商。
 
-    # 反查名称（只针对在线的，并发）
-    online_ips = list(results.keys())
+    # 反查名称（只针对在线的，并发）；离线 IP 不反查，省时间也避免伪造名称
+    online_ips = [ip for ip, r in results.items() if r['online']]
     def do_name(ip):
         if stop_evt is not None and stop_evt.is_set():
             return ip, ''
@@ -1195,7 +1195,7 @@ class IPScannerWindow:
                   foreground='#0066cc').pack(side='left', padx=(12, 0))
 
         tip = ttk.Label(self.win, foreground='#666',
-                        text='说明：ping 不通但 ARP 表有记录的设备也判为在线；名称来自 NetBIOS/反向DNS，部分设备无名称属正常。')
+                        text='说明：ping 走物理网卡（避开代理虚拟网卡代答）；在线=有人使用，离线=空闲；名称来自 NetBIOS/反向DNS，部分设备无名称属正常。')
         tip.pack(fill='x', padx=8, pady=(0, 4))
 
         mid = ttk.Frame(self.win)
@@ -1213,7 +1213,7 @@ class IPScannerWindow:
 
         bottom = ttk.Frame(self.win)
         bottom.pack(fill='x', padx=8, pady=(0, 8))
-        self.summary_var = tk.StringVar(value='在线 0 / 扫描 0')
+        self.summary_var = tk.StringVar(value='在线 0 / 空闲 0 / 共 0')
         ttk.Label(bottom, textvariable=self.summary_var).pack(side='left')
         ttk.Button(bottom, text='导出 CSV', command=self._export_csv,
                    width=10).pack(side='right')
@@ -1230,7 +1230,8 @@ class IPScannerWindow:
         else:
             self.tree.insert('', 'end', iid=ip, values=vals)
         online = sum(1 for r in self.rows.values() if r['online'])
-        self.summary_var.set('在线 %d / 扫描 %d' % (online, len(self.rows)))
+        self.summary_var.set('在线 %d / 空闲 %d / 共 %d' %
+                             (online, len(self.rows) - online, len(self.rows)))
 
     def _start(self):
         if self.scanning:
@@ -1270,7 +1271,7 @@ class IPScannerWindow:
         self.rows.clear()
         for iid in self.tree.get_children():
             self.tree.delete(iid)
-        self.summary_var.set('在线 0 / 扫描 0')
+        self.summary_var.set('在线 0 / 空闲 0 / 共 0')
 
     def _sort(self, key):
         idx = [c[0] for c in self.COLS].index(key)
@@ -1283,7 +1284,9 @@ class IPScannerWindow:
         if not self.rows:
             messagebox.showinfo('提示', '还没有扫描结果', parent=self.win)
             return
-        path = os.path.join(APP_DIR, 'ip_scan_%s.csv' %
+        out_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) \
+            else os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(out_dir, 'ip_scan_%s.csv' %
                             datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
         try:
             with open(path, 'w', encoding='utf-8-sig', newline='') as f:
