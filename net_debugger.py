@@ -12,12 +12,16 @@
 
 import os
 import sys
+import re
 import time
 import socket
 import struct
+import ipaddress
+import subprocess
 import threading
 import queue
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext
 
@@ -351,6 +355,214 @@ def get_local_ips():
     except Exception:
         pass
     return ips
+
+
+# ==================== 局域网 IP 扫描 ====================
+_NO_WINDOW = 0x08000000 if sys.platform == 'win32' else 0   # 隐藏 subprocess 控制台窗口
+
+
+def _run_cmd(args, timeout=4):
+    """跑系统命令并返回文本，失败返回空串。统一隐藏窗口、兼容编码。"""
+    try:
+        p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=timeout, creationflags=_NO_WINDOW)
+        raw = p.stdout or b''
+        for enc in ('gbk', 'utf-8', 'mbcs'):
+            try:
+                return raw.decode(enc)
+            except (UnicodeDecodeError, LookupError):
+                continue
+        return raw.decode('utf-8', 'replace')
+    except Exception:
+        return ''
+
+
+def detect_subnets():
+    """从 ipconfig 解析本机 IPv4/掩码，返回 [(ip, mask), ...]，失败回退 get_local_ips 的 /24。"""
+    pairs = []
+    text = _run_cmd(['ipconfig', '/all'], timeout=6)
+    # 按适配器块解析：一个块里找 IPv4 和 子网掩码
+    ip_re = re.compile(r'(?:IPv4|IP Address|IP 地址)[^\n:]*:\s*(\d+\.\d+\.\d+\.\d+)', re.I)
+    mask_re = re.compile(r'(?:Subnet Mask|子网掩码)[^\n:]*:\s*(\d+\.\d+\.\d+\.\d+)', re.I)
+    blocks = re.split(r'\n\s*\n', text)
+    for b in blocks:
+        mip = ip_re.search(b)
+        mmask = mask_re.search(b)
+        if mip and mmask:
+            ip, mask = mip.group(1), mmask.group(1)
+            if ip.startswith('127.') or ip == '0.0.0.0':
+                continue
+            if ip.startswith('198.18.'):   # 代理软件虚拟网卡基准段，跳过
+                continue
+            pairs.append((ip, mask))
+    if not pairs:
+        for ip in get_local_ips():
+            if not ip.startswith('198.18.'):
+                pairs.append((ip, '255.255.255.0'))
+    # 按 ARP 表里该网段的设备数排序：活跃的真实局域网排最前。
+    # 不用默认出口 IP——代理软件会把它指向虚拟网卡 198.18.x。
+    arp = read_arp_table()
+    def net_hits(p):
+        try:
+            net = ipaddress.ip_network('%s/%s' % (p[0], p[1]), strict=False)
+        except Exception:
+            return 0
+        return sum(1 for a in arp if ipaddress.ip_address(a) in net)
+    pairs.sort(key=lambda p: -net_hits(p))
+    return pairs
+
+
+def subnet_to_cidr(ip, mask):
+    """IP + 掩码 -> CIDR 网段字符串，如 10.10.5.0/24。"""
+    try:
+        return str(ipaddress.IPv4Network('%s/%s' % (ip, mask), strict=False))
+    except Exception:
+        a = ip.split('.')
+        return '%s.%s.%s.0/24' % (a[0], a[1], a[2])
+
+
+def ping_one(ip, timeout_ms=300):
+    """ping 单个 IP，返回 (是否在线, 延迟ms或None)。"""
+    if sys.platform == 'win32':
+        args = ['ping', '-n', '1', '-w', str(timeout_ms), ip]
+    else:
+        args = ['ping', '-c', '1', '-W', str(max(1, timeout_ms // 1000)), ip]
+    t0 = time.perf_counter()
+    txt = _run_cmd(args, timeout=max(2, timeout_ms // 1000 + 2))
+    if re.search(r'(ttl=|TTL=|生存时间)', txt):
+        return True, int((time.perf_counter() - t0) * 1000)
+    if 'Reply from' in txt or '来自' in txt and '回复' in txt:
+        return True, int((time.perf_counter() - t0) * 1000)
+    return False, None
+
+
+def read_arp_table():
+    """读系统 ARP 表，返回 {ip: mac}。"""
+    txt = _run_cmd(['arp', '-a'], timeout=6)
+    table = {}
+    for line in txt.splitlines():
+        m = re.search(r'(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F-]{17})\s+(\w+)', line)
+        if m:
+            table[m.group(1)] = m.group(2).upper().replace('-', ':')
+    return table
+
+
+# 常见 MAC OUI 前缀 -> 厂商/类型（用于"是电脑还是设备"粗判）
+_OUI_HINTS = [
+    ('00:1A:4B', 'Apple/苹果'), ('00:1E:67', 'Intel/英特尔'),
+    ('00:24:D7', 'Intel/英特尔'), ('3C:22:FB', 'Apple/苹果'),
+    ('A4:83:E7', 'Apple/苹果'), ('F0:9F:C2', 'Ubiquiti'),
+    ('B8:27:EB', '树莓派'), ('DC:A6:32', '树莓派'),
+    ('00:0C:29', 'VMware虚拟机'), ('00:50:56', 'VMware虚拟机'),
+    ('08:00:27', 'VirtualBox虚拟机'), ('52:54:00', 'KVM/QEMU虚拟机'),
+    ('00:1B:63', 'Apple/苹果'), ('00:26:BB', 'Apple/苹果'),
+    ('EC:FA:BC', '乐鑫/ESP'), ('24:0A:C4', '乐鑫/ESP'),
+    ('00:1D:43', 'Cisco/思科'), ('00:23:EB', 'Cisco/思科'),
+    ('00:19:E0', 'Cisco/思科'), ('00:11:32', 'Synology/群晖'),
+    ('90:09:D0', 'Synology/群晖'), ('00:1E:90', 'Dell/戴尔'),
+    ('3C:D9:2B', 'HP/惠普'), ('00:24:8C', 'Samsung/三星'),
+    ('D8:32:E6', '小米'), ('28:C6:8E', 'TP-Link'),
+    ('00:1F:1F', '华为'), ('48:5D:60', '华为'),
+]
+
+
+def guess_device_type(ip, mac, name):
+    """粗判设备类型：虚拟机/苹果/路由/?, 有名称倾向电脑或网络设备。"""
+    if mac:
+        for prefix, label in _OUI_HINTS:
+            if mac.upper().startswith(prefix):
+                return label
+    if name:
+        return '有名称主机'
+    if mac:
+        return '未知设备(有MAC)'
+    return '未知'
+
+
+def resolve_name(ip):
+    """反查主机名：先 NetBIOS（电脑名），再反向 DNS。返回名称或空串。"""
+    nb = _run_cmd(['nbtstat', '-A', ip], timeout=3)
+    for line in nb.splitlines():
+        if '<00>' in line:
+            parts = line.split()
+            if parts and parts[0] not in ('NODE', '名称', 'Name'):
+                return parts[0].strip()
+    try:
+        host, _, _ = socket.gethostbyaddr(ip)
+        if host and not host.startswith('['):
+            return host
+    except Exception:
+        pass
+    return ''
+
+
+def scan_subnet(cidr, progress_cb=None, stop_evt=None):
+    """扫描一个网段：并发 ping -> ARP 表 -> 反查名称。
+    通过 progress_cb(dict) 逐个回调结果行；stop_evt 可中止。
+    行字段：ip / online / latency / mac / name / devtype。
+    """
+    try:
+        net = ipaddress.ip_network(cidr, strict=False)
+    except Exception:
+        return
+    if net.num_addresses > 4096:
+        # 太大网段只扫 /24 子集，避免上万次 ping
+        net = ipaddress.ip_network('%s/24' % str(net.network_address), strict=False)
+    hosts = [str(h) for h in net.hosts()]
+    host_set = set(hosts)
+
+    # 扫前 + ping 后各读一次 ARP：前者抓已缓存设备，后者抓 ping 刷新的缓存
+    arp = read_arp_table()
+    results = {}
+
+    def do_ping(ip):
+        if stop_evt is not None and stop_evt.is_set():
+            return ip, False, None
+        return (ip,) + ping_one(ip)
+
+    with ThreadPoolExecutor(max_workers=48) as ex:
+        done = 0
+        for ip, online, latency in ex.map(do_ping, hosts):
+            done += 1
+            if progress_cb:
+                progress_cb(('progress', done, len(hosts)))
+            if stop_evt is not None and stop_evt.is_set():
+                break
+            if online:
+                row = dict(ip=ip, online=True, latency=latency,
+                           mac=arp.get(ip, ''), name='', devtype='')
+                results[ip] = row
+                if progress_cb:
+                    progress_cb(('row', dict(row)))
+
+    arp.update(read_arp_table())   # ping 后系统已刷新 ARP 缓存
+
+    # ARP 里有、但 ping 不通（禁 ping 的设备）也算在线
+    for ip, mac in arp.items():
+        if ip in host_set and ip not in results and mac not in ('00:00:00:00:00:00', 'INCOMPLETE'):
+            row = dict(ip=ip, online=True, latency=None,
+                       mac=mac, name='', devtype='')
+            results[ip] = row
+            if progress_cb:
+                progress_cb(('row', dict(row)))
+
+    # 反查名称（只针对在线的，并发）
+    online_ips = list(results.keys())
+    def do_name(ip):
+        if stop_evt is not None and stop_evt.is_set():
+            return ip, ''
+        return ip, resolve_name(ip)
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        for ip, name in ex.map(do_name, online_ips):
+            if stop_evt is not None and stop_evt.is_set():
+                break
+            results[ip]['name'] = name
+            results[ip]['devtype'] = guess_device_type(ip, results[ip]['mac'], name)
+            if progress_cb:
+                progress_cb(('row', dict(results[ip])))   # 同 ip 覆盖更新
+
+    if progress_cb:
+        progress_cb(('done', len(results)))
 
 
 # ==================== 日志 ====================
@@ -918,6 +1130,179 @@ class NetView(ttk.Frame):
 
 
 # ==================== 主窗口 ====================
+class IPScannerWindow:
+    """独立局域网 IP 扫描窗口：并发 ping + ARP + 名称反查，结果表格展示。"""
+
+    COLS = [('ip', 'IP 地址', 130), ('status', '状态', 70), ('name', '名称/电脑名', 190),
+            ('devtype', '设备类型', 150), ('mac', 'MAC 地址', 150), ('latency', '延迟', 70)]
+
+    def __init__(self, parent):
+        self.parent = parent
+        self.win = tk.Toplevel(parent)
+        self.win.title('局域网 IP 扫描')
+        self.win.geometry('820x480')
+        self.win.transient(parent)
+        self.q = queue.Queue()
+        self.stop_evt = threading.Event()
+        self.scanning = False
+        self.rows = {}          # ip -> row dict
+        self._build()
+        self.win.after(120, self._poll)
+
+    def _build(self):
+        top = ttk.Frame(self.win)
+        top.pack(fill='x', padx=8, pady=8)
+        ttk.Label(top, text='扫描网段:').pack(side='left')
+        self.cidr_var = tk.StringVar()
+        pairs = detect_subnets()
+        cidrs = []
+        for ip, mask in pairs:
+            c = subnet_to_cidr(ip, mask)
+            if c not in cidrs:
+                cidrs.append(c)
+        self.cidr_combo = ttk.Combobox(top, textvariable=self.cidr_var,
+                                       values=cidrs, width=20)
+        if cidrs:
+            self.cidr_combo.current(0)
+        self.cidr_combo.pack(side='left', padx=(4, 8))
+        self.scan_btn = ttk.Button(top, text='开始扫描', command=self._start, width=10)
+        self.scan_btn.pack(side='left')
+        self.stop_btn = ttk.Button(top, text='停止', command=self._stop,
+                                   width=8, state='disabled')
+        self.stop_btn.pack(side='left', padx=(6, 0))
+        ttk.Button(top, text='清空', command=self._clear, width=8).pack(side='left', padx=(6, 0))
+        self.progress_var = tk.StringVar(value='就绪')
+        ttk.Label(top, textvariable=self.progress_var,
+                  foreground='#0066cc').pack(side='left', padx=(12, 0))
+
+        tip = ttk.Label(self.win, foreground='#666',
+                        text='说明：ping 不通但 ARP 表有记录的设备也判为在线；名称来自 NetBIOS/反向DNS，部分设备无名称属正常。')
+        tip.pack(fill='x', padx=8, pady=(0, 4))
+
+        mid = ttk.Frame(self.win)
+        mid.pack(fill='both', expand=True, padx=8, pady=(0, 8))
+        cols = [c[0] for c in self.COLS]
+        self.tree = ttk.Treeview(mid, columns=cols, show='headings', height=16)
+        for key, label, width in self.COLS:
+            self.tree.heading(key, text=label,
+                              command=lambda k=key: self._sort(k))
+            self.tree.column(key, width=width, anchor='w')
+        vsb = ttk.Scrollbar(mid, orient='vertical', command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side='left', fill='both', expand=True)
+        vsb.pack(side='right', fill='y')
+
+        bottom = ttk.Frame(self.win)
+        bottom.pack(fill='x', padx=8, pady=(0, 8))
+        self.summary_var = tk.StringVar(value='在线 0 / 扫描 0')
+        ttk.Label(bottom, textvariable=self.summary_var).pack(side='left')
+        ttk.Button(bottom, text='导出 CSV', command=self._export_csv,
+                   width=10).pack(side='right')
+
+    def _set_row(self, row):
+        ip = row['ip']
+        self.rows[ip] = row
+        vals = (row['ip'], '在线' if row['online'] else '离线',
+                row.get('name') or '-', row.get('devtype') or '-',
+                row.get('mac') or '-',
+                ('%d ms' % row['latency']) if row.get('latency') is not None else '-')
+        if self.tree.exists(ip):
+            self.tree.item(ip, values=vals)
+        else:
+            self.tree.insert('', 'end', iid=ip, values=vals)
+        online = sum(1 for r in self.rows.values() if r['online'])
+        self.summary_var.set('在线 %d / 扫描 %d' % (online, len(self.rows)))
+
+    def _start(self):
+        if self.scanning:
+            return
+        cidr = self.cidr_var.get().strip()
+        try:
+            ipaddress.ip_network(cidr, strict=False)
+        except Exception:
+            messagebox.showerror('网段错误', '网段格式不对，示例：192.168.1.0/24',
+                                 parent=self.win)
+            return
+        self._clear()
+        self.scanning = True
+        self.stop_evt.clear()
+        self.scan_btn.configure(state='disabled')
+        self.stop_btn.configure(state='normal')
+        self.progress_var.set('扫描中…')
+        t = threading.Thread(target=self._worker, args=(cidr,), daemon=True)
+        t.start()
+
+    def _worker(self, cidr):
+        def cb(msg):
+            self.q.put(msg)
+        try:
+            scan_subnet(cidr, progress_cb=cb, stop_evt=self.stop_evt)
+        except Exception as e:
+            self.q.put(('error', '扫描异常: %s' % e))
+        finally:
+            self.q.put(('finish', None))
+
+    def _stop(self):
+        self.stop_evt.set()
+        self.stop_btn.configure(state='disabled')
+        self.progress_var.set('正在停止…')
+
+    def _clear(self):
+        self.rows.clear()
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        self.summary_var.set('在线 0 / 扫描 0')
+
+    def _sort(self, key):
+        idx = [c[0] for c in self.COLS].index(key)
+        items = list(self.tree.get_children(''))
+        items.sort(key=lambda iid: str(self.tree.set(iid, key)).lower())
+        for pos, iid in enumerate(items):
+            self.tree.move(iid, '', pos)
+
+    def _export_csv(self):
+        if not self.rows:
+            messagebox.showinfo('提示', '还没有扫描结果', parent=self.win)
+            return
+        path = os.path.join(APP_DIR, 'ip_scan_%s.csv' %
+                            datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
+        try:
+            with open(path, 'w', encoding='utf-8-sig', newline='') as f:
+                f.write('IP地址,状态,名称,设备类型,MAC地址,延迟(ms)\n')
+                for r in sorted(self.rows.values(), key=lambda x: x['ip']):
+                    f.write('%s,%s,%s,%s,%s,%s\n' % (
+                        r['ip'], '在线' if r['online'] else '离线',
+                        r.get('name') or '', r.get('devtype') or '',
+                        r.get('mac') or '',
+                        r.get('latency') if r.get('latency') is not None else ''))
+            messagebox.showinfo('导出成功', path, parent=self.win)
+        except OSError as e:
+            messagebox.showerror('导出失败', str(e), parent=self.win)
+
+    def _poll(self):
+        for _ in range(2000):
+            try:
+                msg = self.q.get_nowait()
+            except queue.Empty:
+                break
+            kind = msg[0]
+            if kind == 'progress':
+                self.progress_var.set('已检测 %d / %d' % (msg[1], msg[2]))
+            elif kind == 'row':
+                self._set_row(msg[1])
+            elif kind == 'done':
+                self.progress_var.set('完成，在线 %d 台' % msg[1])
+            elif kind == 'error':
+                self.progress_var.set(msg[1])
+            elif kind == 'finish':
+                self.scanning = False
+                self.scan_btn.configure(state='normal')
+                self.stop_btn.configure(state='disabled')
+                if self.stop_evt.is_set():
+                    self.progress_var.set('已停止')
+        self.win.after(120, self._poll)
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -944,6 +1329,8 @@ class App:
         self.tcp_btn.pack(side='left')
         self.hb_var = tk.BooleanVar(value=False)
         ttk.Button(bar, text='刷新IP', command=self._refresh_ips, width=8).pack(side='left', padx=6)
+        ttk.Button(bar, text='扫描IP', command=self._open_ip_scanner,
+                   width=8).pack(side='left', padx=(0, 6))
         ttk.Label(bar, text='绑定网卡:').pack(side='left')
         self.bind_var = tk.StringVar(value='0.0.0.0（全部网卡）')
         self.bind_combo = ttk.Combobox(bar, textvariable=self.bind_var,
@@ -1007,6 +1394,10 @@ class App:
         self.set_value_entry.bind('<Return>', lambda e: self._set_param())
         ttk.Button(quick_bar, text='设置参数', width=10,
                    command=self._set_param).pack(side='left', padx=(6, 2))
+
+    def _open_ip_scanner(self):
+        """弹出独立 IP 扫描窗口（多个实例各自独立，互不干扰）"""
+        IPScannerWindow(self.root)
 
     def _set_param(self):
         """按当前设备 PART_NO 构造 0x89 帧，发送选中的参数值"""
