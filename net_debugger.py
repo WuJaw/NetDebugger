@@ -275,24 +275,6 @@ def _set_clipboard_image(img):
         user32.CloseClipboard()
 
 
-def dec_to_hex_byte(text):
-    """
-    十进制字符串 -> 一个字节的 HEX（大写两位）。
-    接受 -128~255：负数按 int8 补码映射（如 -90 -> A6），
-    正数 0~255 直接转（如 166 -> A6）。返回 None 表示空或非法。
-    """
-    s = (text or '').strip()
-    if not s:
-        return None
-    try:
-        val = int(s, 10)
-    except ValueError:
-        return None
-    if val < -128 or val > 255:
-        return None
-    return '%02X' % (val & 0xFF)
-
-
 def extract_part_no(data):
     """从一包数据里提取基站 PART_NO：A1 帧偏移3~6的4字节，返回大写HEX或None"""
     st = data.find(0x3E)
@@ -1347,18 +1329,6 @@ class App:
                                    command=self._on_screenshot)
         self.snap_btn.pack(side='right', padx=(4, 0))
 
-        # 右上角：HEX 进制转换小工具
-        conv = ttk.LabelFrame(bar, text='进制转换')
-        conv.pack(side='right', padx=(4, 0))
-        self.conv_var = tk.StringVar()
-        cve = ttk.Entry(conv, textvariable=self.conv_var, width=8)
-        cve.pack(side='left', padx=(4, 2), pady=3)
-        cve.bind('<KeyRelease>', self._on_conv_input)
-        ttk.Label(conv, text='(10) →').pack(side='left')
-        self.conv_hex_var = tk.StringVar(value='HEX: -')
-        ttk.Label(conv, textvariable=self.conv_hex_var, width=10,
-                  foreground='#0066cc').pack(side='left')
-
         # 第二行：本机 IP 清单
         ipbar = ttk.Frame(self.root)
         ipbar.pack(fill='x', padx=6, pady=(0, 6))
@@ -1450,11 +1420,6 @@ class App:
     def _on_hold_toggle(self):
         self.hold_scroll = bool(self.hold_var.get())
         self.q.put(('sys', '保持滚动位置已%s' % ('开启' if self.hold_scroll else '关闭')))
-
-    def _on_conv_input(self, event=None):
-        """十进制输入框实时转 HEX 字节"""
-        hx = dec_to_hex_byte(self.conv_var.get())
-        self.conv_hex_var.set('HEX: %s' % hx if hx is not None else 'HEX: -')
 
     def _on_screenshot(self):
         """截取整个窗口放入剪贴板，可直接 Ctrl+V 粘贴"""
