@@ -51,15 +51,15 @@ if not exist "python\autocommit.py" (
 )
 
 rem Close running app so the exe is not locked during build
-tasklist /FI "IMAGENAME eq NetDebugger_V1.0.exe" 2>nul | find /I "NetDebugger_V1.0.exe" >nul
+tasklist /FI "IMAGENAME eq NetDebugger.exe" 2>nul | find /I "NetDebugger.exe" >nul
 if not errorlevel 1 (
-    echo Closing running NetDebugger_V1.0.exe ...
-    taskkill /F /IM NetDebugger_V1.0.exe >nul 2>&1
+    echo Closing running NetDebugger.exe ...
+    taskkill /F /IM NetDebugger.exe >nul 2>&1
 )
 
 echo.
 echo [1/3] Building exe ...
-"%PYDIR%Scripts\pyinstaller.exe" -F -w -n NetDebugger_V1.0 -y -i app.ico --add-data "app.ico;." --distpath . net_debugger.py
+"%PYDIR%Scripts\pyinstaller.exe" -F -w -n NetDebugger -y -i app.ico --add-data "app.ico;." --distpath . net_debugger.py
 if errorlevel 1 (
     echo [ERROR] build failed
     pause

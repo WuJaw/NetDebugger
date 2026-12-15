@@ -18,8 +18,8 @@ import os, sys, json, re, getpass, subprocess, urllib.request, urllib.error
 REPO = 'WuJaw/NetDebugger'
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, 'net_debugger.py')
-DEFAULT_EXE = os.path.join(HERE, 'NetDebugger_V1.0.exe')
-ASSET_NAME = 'NetDebugger_V1.0.exe'   # 附件名固定，软件靠 API 拿地址，不依赖名字
+DEFAULT_EXE = os.path.join(HERE, 'NetDebugger.exe')
+ASSET_NAME = 'NetDebugger.exe'   # 附件名固定，软件靠 API 拿地址，不依赖名字
 
 
 def token_from_git_credential():
