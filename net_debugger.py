@@ -403,10 +403,16 @@ def subnet_to_cidr(ip, mask):
         return '%s.%s.%s.0/24' % (a[0], a[1], a[2])
 
 
-def ping_one(ip, timeout_ms=300):
-    """ping 单个 IP，返回 (是否在线, 延迟ms或None)。"""
+def ping_one(ip, timeout_ms=300, src=None):
+    """ping 单个 IP，返回 (是否在线, 延迟ms或None)。
+    src 指定源地址（Windows -S），用于绕开代理 TUN 网卡对 ICMP 的全局代答：
+    不指定时代理会劫持所有 ping，任何 IP 都回 TTL=64 <1ms，扫描全是假在线。
+    """
     if sys.platform == 'win32':
-        args = ['ping', '-n', '1', '-w', str(timeout_ms), ip]
+        args = ['ping', '-n', '1', '-w', str(timeout_ms)]
+        if src:
+            args += ['-S', src]
+        args.append(ip)
     else:
         args = ['ping', '-c', '1', '-W', str(max(1, timeout_ms // 1000)), ip]
     t0 = time.perf_counter()
@@ -493,6 +499,38 @@ def scan_subnet(cidr, progress_cb=None, stop_evt=None):
     hosts = [str(h) for h in net.hosts()]
     host_set = set(hosts)
 
+    # 选物理网卡 IP 作 ping 源地址：代理 TUN 网卡（198.18.x）会代答所有 ICMP，
+    # 不指定 -S 的话任何 IP 都"在线"。优先取与目标网段同段的本机 IP，排除虚拟段。
+    src = ''
+    for ip, mask in detect_subnets():
+        try:
+            # 比较网段本身（不是 IP 是否落在子集内），这样扫 /28 子集也能选到
+            # 10.10.5.170/24 这个主网卡 IP
+            if ipaddress.ip_network('%s/%s' % (ip, mask), strict=False) == \
+               ipaddress.ip_network(str(net.network_address) + '/' +
+                                    str(net.prefixlen), strict=False):
+                src = ip
+                break
+            if ipaddress.ip_address(ip) in net:
+                src = ip
+                break
+        except Exception:
+            pass
+    if not src:
+        # 同网段没找到，取与目标同前三段的本机 IP；再不行取任意非虚拟网卡 IP
+        prefix = '.'.join(str(net.network_address).split('.')[:3])
+        for ip in get_local_ips():
+            if ip.startswith('198.18.') or ip.startswith('127.'):
+                continue
+            if ip.startswith(prefix):
+                src = ip
+                break
+        if not src:
+            for ip in get_local_ips():
+                if not ip.startswith('198.18.') and not ip.startswith('127.'):
+                    src = ip
+                    break
+
     # 扫前 + ping 后各读一次 ARP：前者抓已缓存设备，后者抓 ping 刷新的缓存
     arp = read_arp_table()
     results = {}
@@ -500,7 +538,7 @@ def scan_subnet(cidr, progress_cb=None, stop_evt=None):
     def do_ping(ip):
         if stop_evt is not None and stop_evt.is_set():
             return ip, False, None
-        return (ip,) + ping_one(ip)
+        return (ip,) + ping_one(ip, src=src)
 
     with ThreadPoolExecutor(max_workers=48) as ex:
         done = 0
@@ -518,15 +556,14 @@ def scan_subnet(cidr, progress_cb=None, stop_evt=None):
                     progress_cb(('row', dict(row)))
 
     arp.update(read_arp_table())   # ping 后系统已刷新 ARP 缓存
+    for row in results.values():   # 用刷新后的 ARP 表补 MAC
+        if not row['mac']:
+            row['mac'] = arp.get(row['ip'], '')
 
-    # ARP 里有、但 ping 不通（禁 ping 的设备）也算在线
-    for ip, mac in arp.items():
-        if ip in host_set and ip not in results and mac not in ('00:00:00:00:00:00', 'INCOMPLETE'):
-            row = dict(ip=ip, online=True, latency=None,
-                       mac=mac, name='', devtype='')
-            results[ip] = row
-            if progress_cb:
-                progress_cb(('row', dict(row)))
+    # 注意：不用 ARP 表补全"禁 ping 设备"。ARP 缓存会保留大量已离线主机的旧 MAC
+    # （本机实测 163 条里多数已 ping 不通），代理 TUN 还会留下假条目。
+    # 只认 ping -S 物理网卡的结果，避免把离线设备误报成在线。
+    # MAC 仍从 ARP 表取，仅用于给已确认在线的 IP 标注厂商。
 
     # 反查名称（只针对在线的，并发）
     online_ips = list(results.keys())
