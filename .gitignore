@@ -1,0 +1,9 @@
+build/
+*.spec
+__pycache__/
+*.pyc
+NetDebugger_V1.0.exe
+*.exe.bak
+NetDebugger_V1.0.v*.exe
+*.update.exe
+logs/

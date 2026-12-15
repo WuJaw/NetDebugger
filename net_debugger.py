@@ -1,0 +1,1176 @@
+# -*- coding: utf-8 -*-
+"""
+网络调试助手（独立版）
+========================================
+- TCP Server : 32 路设备主动连入（槽位 NET01~NET32）
+- UI         : 单页 + 下拉框选已连设备（IP:端口），显示/发送都针对选中设备
+- 日志       : 每设备每小时一个文件，按 日期/小时 分文件夹 logs/20261207/10/91400022_20261207_10.log，缓冲写入 + 每秒 flush
+- UI         : tkinter（标准库，零额外依赖）
+
+运行：python net_debugger.py  或双击 run_net.bat
+"""
+
+import os
+import sys
+import time
+import socket
+import struct
+import threading
+import queue
+import datetime
+import tkinter as tk
+from tkinter import ttk, messagebox, scrolledtext
+
+try:
+    from PIL import Image, ImageGrab
+except ImportError:
+    Image = ImageGrab = None   # 截图功能不可用（不影响主程序）
+
+
+def _res_path(name):
+    """兼容源码运行与 PyInstaller 打包后的资源路径"""
+    base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+# ==================== 配置 ====================
+VERSION = '1.0.0'
+
+MAX_TCP_CLIENTS   = 32
+LOG_DIR           = 'logs'
+FLUSH_INTERVAL    = 1.0     # 日志刷盘周期（秒）
+UI_POLL_MS        = 100     # UI 刷新周期（毫秒）
+MAX_DISPLAY_LINES = 1000    # 单页最大显示行数
+RECV_SIZE         = 4096
+DEFAULT_TCP_PORT  = 9000
+# 用户提供的 0x88 查询帧样例（PART_NO=91401240, CRC B588），作生成函数的校验基准
+QUICK_SEND_FRAME  = bytes.fromhex('3E 0D 88 91 40 12 40 91 40 12 40 FF B5 88 3F')
+
+
+# ==================== 心跳 F0 回复 ====================
+# 协议来源: 参考 python/Python脚本/analyze_1205_heartbeat.py + crc16_reply_tool.py
+#   心跳请求: 3E 19 A1 [ID4] ... 3F  (27字节, 约15秒一条, ID在偏移3~6)
+#   F0 回复 : 3E 0C F0 [ID4] 00 00 00 00 [CRC2] 3F  (14字节)
+#   CRC     : CRC-16/CCITT poly=0x1021 init=0 refin/refout=True xorout=0
+#             计算范围 = 0C 起至数据末尾(10字节), 大端输出
+
+def _crc16_ccitt(data):
+    """CRC-16/CCITT: 双反射, 0x1021, init=0, xorout=0"""
+    crc = 0
+    for b in data:
+        b = int('{:08b}'.format(b)[::-1], 2)
+        crc ^= (b << 8) & 0xFFFF
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return int('{:016b}'.format(crc)[::-1], 2) & 0xFFFF
+
+
+def build_hb_reply(id_bytes):
+    """由心跳帧的4字节基站ID生成 F0 回复帧(bytes)"""
+    idb = bytes(id_bytes)
+    body = bytes([0x0C, 0xF0]) + idb + bytes([0x00, 0x00, 0x00, 0x00])
+    c = _crc16_ccitt(body)
+    return bytes([0x3E, 0x0C, 0xF0]) + idb + bytes([0x00, 0x00, 0x00, 0x00,
+                                                    c >> 8, c & 0xFF, 0x3F])
+
+
+def build_88_query_frame(part_no):
+    """
+    按指定 PART_NO 生成 0x88 查询帧（15字节）。
+    帧结构: 3E 0D 88 [ID4] [ID4] FF [CRC2] 3F，两处 ID 均替换，CRC 重算。
+    """
+    try:
+        idb = bytes.fromhex(part_no.replace(' ', '')) if part_no else b''
+    except ValueError:
+        return None
+    if len(idb) != 4:
+        return None
+    body = bytes([0x0D, 0x88]) + idb + idb + bytes([0xFF])
+    c = _crc16_ccitt(body)
+    return bytes([0x3E]) + body + bytes([c >> 8, c & 0xFF, 0x3F])
+
+
+def build_89_set_frame(part_no, index, params):
+    """
+    按指定 PART_NO 生成 0x89 参数设置帧。
+    帧结构: 3E [0D+参数长度] 89 [ID4] [ID4] index [参数] [CRC2] 3F
+    协议来源: miniEngine_v1.0.9.03/ChengPacket.py loc_param_set()
+    """
+    try:
+        idb = bytes.fromhex(part_no.replace(' ', '')) if part_no else b''
+    except ValueError:
+        return None
+    if len(idb) != 4 or not isinstance(params, (bytes, bytearray)):
+        return None
+    params = bytes(params)
+    body = bytes([0x0D + len(params), 0x89]) + idb + idb + \
+           bytes([index & 0xFF]) + params
+    c = _crc16_ccitt(body)
+    return bytes([0x3E]) + body + bytes([c >> 8, c & 0xFF, 0x3F])
+
+
+# ==================== Locator BLE 参数解析 ====================
+# 来源：协议文档 6.5.3 Locator BLE parameter 表
+# 查询回复：A1 帧中 0xFF(全部参数) 后按 index+data 顺序排列
+
+BLE_PARAM_SPEC = {
+    0x02: ('归属基站PartNo', 4),
+    0x06: ('ibeacon发射功率', 1),
+    0x11: ('蓝牙工作模式', 1),
+    0x12: ('iBeacon发送周期', 1),
+    0x13: ('IBeacon UUID', 16),
+    0x14: ('IBeacon major', 2),
+    0x15: ('IBeacon minor', 2),
+    0x16: ('蓝牙扫描信道', 1),
+    0x17: ('上行RSSI过滤', 1),
+}
+
+_BLE_ENUM = {
+    0x06: {1: '低', 2: '正常', 3: '高'},
+    0x11: {0: '无蓝牙', 1: '导航', 2: '定位导航一体（只读）'},
+    0x12: {0: '关闭iBeacon功能', 2: '300ms', 3: '400ms', 4: '500ms', 5: '750ms',
+           6: '1s', 7: '2s', 8: '3s', 9: '4s'},
+    0x16: {1: '37ch', 4: '39ch', 5: '37ch + 39ch'},
+}
+
+
+def _describe_ble_param(idx, val):
+    """把单个参数原始字节转成可读描述"""
+    if idx == 0x02:
+        return val.hex().upper()
+    if idx == 0x13:
+        h = val.hex().upper()
+        return '%s-%s-%s-%s-%s' % (h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
+    if idx in (0x14, 0x15):
+        return str(int.from_bytes(val, 'big'))
+    if idx == 0x17:
+        return '%d dBm' % (val[0] - 256 if val[0] >= 128 else val[0])
+    if idx in _BLE_ENUM:
+        v = val[0]
+        desc = _BLE_ENUM[idx].get(v)
+        return desc if desc else '未定义值 0x%02X' % v
+    return val.hex().upper()
+
+
+def parse_ble_params(data):
+    """
+    从一包数据里解析 0xFF 全部参数回复，返回 [(index, name, raw, desc), ...]；
+    不是参数回复帧则返回 None。
+    """
+    st = data.find(0x3E)
+    while st >= 0:
+        en = data.find(0x3F, st + 1)
+        if en < 0:
+            break
+        fr = data[st:en + 1]
+        if len(fr) >= 25 and fr[2] == 0xA1 and fr[19] == 0xFF:
+            # 0xFF = 全部参数，固定位于帧内偏移19；其余帧继续找下一帧
+            pos = 19
+            rows = []
+            i = pos + 1
+            while i + 1 < len(fr) - 3:      # 末尾留 CRC2 + 3F
+                idx = fr[i]
+                if idx == 0x00:             # 结束标志
+                    break
+                if idx not in BLE_PARAM_SPEC:
+                    break
+                name, ln = BLE_PARAM_SPEC[idx]
+                if i + 1 + ln > len(fr) - 3:
+                    break
+                val = fr[i + 1:i + 1 + ln]
+                rows.append(('0x%02X' % idx, name,
+                             ' '.join('%02X' % x for x in val),
+                             _describe_ble_param(idx, val)))
+                i += 1 + ln
+            return rows or None
+        st = data.find(0x3E, st + 1)
+    return None
+
+
+def capture_window_to_clipboard(root):
+    """
+    截取整个软件窗口，放入系统剪贴板（CF_DIB 位图），可直接 Ctrl+V 粘贴。
+    返回 (True, None) 或 (False, 错误信息)。
+    """
+    if ImageGrab is None:
+        return False, '未安装 Pillow（pip install pillow）'
+    try:
+        root.update_idletasks()
+        x = root.winfo_rootx()
+        y = root.winfo_rooty()
+        w = root.winfo_width()
+        h = root.winfo_height()
+        if w <= 0 or h <= 0:
+            return False, '窗口尺寸无效'
+        img = ImageGrab.grab(bbox=(x, y, x + w, y + h))
+        _set_clipboard_image(img)
+        return True, None
+    except Exception as e:
+        return False, str(e)
+
+
+def _set_clipboard_image(img):
+    """把 PIL Image 写入 Windows 剪贴板（CF_DIB, 32bit BGRA bottom-up）。
+    32bit 每行天然 4 字节对齐，无 stride 补齐问题（24bit 在宽度*3 非 4 倍数时会撕裂）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    CF_DIB = 8
+    GMEM_MOVEABLE = 0x0002
+    width, height = img.size
+    # RGBA -> BGRA（通道重排全在 PIL/C 层完成）+ 垂直翻转成 bottom-up
+    im = img.convert('RGBA')
+    r, g, b, a = im.split()
+    pixels = Image.merge('RGBA', (b, g, r, a)).transpose(
+        Image.FLIP_TOP_BOTTOM).tobytes()
+    header = struct.pack('<IiiHHIIiiII',
+                         40, width, height, 1, 32, 0,
+                         len(pixels), 0, 0, 0, 0)
+    dib = header + pixels
+
+    kernel32 = ctypes.windll.kernel32
+    user32 = ctypes.windll.user32
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.EmptyClipboard.argtypes = []
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.CloseClipboard.argtypes = []
+
+    hg = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib))
+    if not hg:
+        raise OSError('GlobalAlloc 失败')
+    ptr = kernel32.GlobalLock(hg)
+    if not ptr:
+        kernel32.GlobalFree(hg)
+        raise OSError('GlobalLock 失败')
+    ctypes.memmove(ptr, dib, len(dib))
+    kernel32.GlobalUnlock(hg)
+
+    # 剪贴板可能被其他进程短暂占用，重试几次
+    opened = False
+    for _ in range(6):
+        if user32.OpenClipboard(0):
+            opened = True
+            break
+        time.sleep(0.05)
+    if not opened:
+        kernel32.GlobalFree(hg)
+        raise OSError('OpenClipboard 失败（被占用）')
+    try:
+        user32.EmptyClipboard()
+        if not user32.SetClipboardData(CF_DIB, hg):
+            kernel32.GlobalFree(hg)
+            raise OSError('SetClipboardData 失败')
+    finally:
+        user32.CloseClipboard()
+
+
+def dec_to_hex_byte(text):
+    """
+    十进制字符串 -> 一个字节的 HEX（大写两位）。
+    接受 -128~255：负数按 int8 补码映射（如 -90 -> A6），
+    正数 0~255 直接转（如 166 -> A6）。返回 None 表示空或非法。
+    """
+    s = (text or '').strip()
+    if not s:
+        return None
+    try:
+        val = int(s, 10)
+    except ValueError:
+        return None
+    if val < -128 or val > 255:
+        return None
+    return '%02X' % (val & 0xFF)
+
+
+def extract_part_no(data):
+    """从一包数据里提取基站 PART_NO：A1 帧偏移3~6的4字节，返回大写HEX或None"""
+    st = data.find(0x3E)
+    while st >= 0:
+        en = data.find(0x3F, st + 1)
+        if en < 0:
+            break
+        fr = data[st:en + 1]
+        # 数据帧 len字节=0x21/0x2B/0x35，心跳=0x19；共同点 fr[2]==0xA1
+        if len(fr) >= 7 and fr[2] == 0xA1:
+            return fr[3:7].hex().upper()
+        st = data.find(0x3E, st + 1)
+    return None
+
+
+def extract_hb_ids(data, pending):
+    """
+    从 TCP 字节流中提取心跳帧ID，处理粘包/半包。
+    pending: bytearray 跨 recv 残留；返回 (ids列表, pending)
+    """
+    pending.extend(data)
+    ids = []
+    while True:
+        st = pending.find(0x3E)
+        if st < 0:
+            pending.clear()
+            break
+        if st > 0:
+            del pending[:st]
+        en = pending.find(0x3F, 1)
+        if en < 0:
+            if len(pending) > 64:   # 噪声堆积保护
+                pending.clear()
+            break
+        fr = bytes(pending[:en + 1])
+        del pending[:en + 1]
+        if len(fr) == 27 and fr[1] == 0x19 and fr[2] == 0xA1:
+            ids.append(fr[3:7])
+    return ids, pending
+
+
+# ==================== 本机网卡 IP ====================
+def get_local_ips():
+    """返回本机所有 IPv4（排除回环）。第一个元素是默认出口 IP，标注为主网卡。"""
+    ips = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(('8.8.8.8', 80))
+        primary = s.getsockname()[0]
+        s.close()
+        if primary and primary != '0.0.0.0':
+            ips.append(primary)
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip != '127.0.0.1' and ip not in ips:
+                ips.append(ip)
+    except Exception:
+        pass
+    return ips
+
+
+# ==================== 日志 ====================
+class HourlyLogWriter:
+    """单个通道的按小时轮转日志写入器（线程安全）"""
+
+    def __init__(self, prefix, log_dir=LOG_DIR, addr=''):
+        self.prefix = prefix
+        self.log_dir = log_dir
+        self.addr = addr          # 'IP:PORT'，写进每行日志标签
+        self.cur_hour = None
+        self.fp = None
+        self.buf = []
+        self.lock = threading.Lock()
+        os.makedirs(log_dir, exist_ok=True)
+
+    def set_addr(self, addr):
+        """重连后端口变化，更新日志行内的 IP:PORT"""
+        with self.lock:
+            self.addr = addr
+
+    def _filename(self, dt):
+        day = dt.strftime('%Y%m%d')
+        hour = dt.strftime('%H')
+        return os.path.join(self.log_dir, day, hour, '%s_%s_%s.log' % (
+            self.prefix, day, hour))
+
+    def set_prefix(self, prefix):
+        """识别到基站 PART_NO 后切换文件名前缀；立即关闭旧文件，下一包写新文件"""
+        with self.lock:
+            if prefix == self.prefix:
+                return False
+            self.prefix = prefix
+            if self.fp:
+                self._flush_locked()
+                self.fp.close()
+                self.fp = None
+                self.cur_hour = None
+            return True
+
+    def _rotate(self, dt):
+        hour_key = dt.strftime('%Y%m%d_%H')
+        if hour_key == self.cur_hour:
+            return
+        if self.fp:
+            self._flush_locked()
+            self.fp.close()
+            self.fp = None
+        self.cur_hour = hour_key
+        path = self._filename(dt)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.fp = open(path, 'a', encoding='utf-8')
+
+    def write(self, direction, data):
+        now = datetime.datetime.now()
+        ts = now.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+        hexstr = ' '.join('%02X' % b for b in data)
+        with self.lock:
+            tag = '%s %s' % (self.prefix, self.addr) if self.addr else self.prefix
+            line = '%s [%s] %s %s\n' % (ts, tag, direction, hexstr)
+            self._rotate(now)
+            self.buf.append(line)
+
+    def _flush_locked(self):
+        if self.buf and self.fp:
+            self.fp.writelines(self.buf)
+            self.buf.clear()
+            self.fp.flush()
+
+    def flush(self):
+        with self.lock:
+            self._flush_locked()
+
+    def close(self):
+        with self.lock:
+            self._flush_locked()
+            if self.fp:
+                self.fp.close()
+                self.fp = None
+                self.cur_hour = None
+
+
+class LogManager:
+    """统一管理所有写入器，后台定时 flush"""
+
+    def __init__(self, log_dir=LOG_DIR):
+        self.log_dir = log_dir
+        self.writers = {}
+        self.lock = threading.Lock()
+        self.stop_evt = threading.Event()
+        self.thread = threading.Thread(target=self._flush_loop, daemon=True)
+        self.thread.start()
+
+    def get(self, name, addr=None):
+        with self.lock:
+            if name not in self.writers:
+                self.writers[name] = HourlyLogWriter(name, self.log_dir, addr or '')
+            elif addr:
+                self.writers[name].set_addr(addr)   # 同一槽位重连后更新端口
+            return self.writers[name]
+
+    def _flush_loop(self):
+        while not self.stop_evt.wait(FLUSH_INTERVAL):
+            with self.lock:
+                writers = list(self.writers.values())
+            for w in writers:
+                w.flush()
+
+    def shutdown(self):
+        self.stop_evt.set()
+        with self.lock:
+            for w in self.writers.values():
+                w.close()
+            self.writers.clear()
+
+
+# ==================== 端口占用检测 ====================
+def port_has_listener(host, port):
+    """
+    检测端口上是否已有程序在监听。
+    Windows 的 SO_REUSEADDR 允许第二个 socket 绑同一端口且不报错（连接会被
+    其中一个进程抢走），所以启动前必须先探测，避免两个助手同时监听同一端口。
+    先用不带 SO_REUSEADDR 的独占绑定区分"空闲"和"占用/TIME_WAIT"，
+    再用 connect_ex 区分"活跃监听"和"仅 TIME_WAIT"。
+    """
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind((host, port))
+        return False
+    except OSError:
+        pass
+    finally:
+        probe.close()
+
+    targets = ['127.0.0.1']
+    if host not in ('0.0.0.0', '', '127.0.0.1'):
+        targets.insert(0, host)
+    for ip in get_local_ips():
+        if ip not in targets:
+            targets.append(ip)
+    for ip in targets:
+        s = socket.socket()
+        s.settimeout(0.15)
+        try:
+            if s.connect_ex((ip, port)) == 0:
+                return True
+        except OSError:
+            pass
+        finally:
+            s.close()
+    return False
+
+
+# ==================== TCP 服务端 ====================
+class TCPServer:
+    """阻塞式 socket + 每连接一线程；槽位 0~31 对应 NET01~NET32"""
+
+    def __init__(self, host, port, ui_q, log_mgr, hb_enabled_cb=None):
+        self.host = host
+        self.port = port
+        self.ui_q = ui_q
+        self.log_mgr = log_mgr
+        self.hb_enabled_cb = hb_enabled_cb or (lambda: False)
+        self.sock = None
+        self.running = False
+        self.clients = {}       # slot -> dict(conn, addr, log, stop, thread)
+        self.lock = threading.Lock()
+        self.server_thread = None
+        self.conn_seq = 0       # 连接序号，用于识别同一设备的最新端口
+
+    def start(self):
+        if self.running:
+            return False, '服务已在运行'
+        if port_has_listener(self.host, self.port):
+            return False, ('端口 %d 已被占用（另一个程序正在监听），'
+                           '请关闭对方或换端口' % self.port)
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((self.host, self.port))
+            s.listen(MAX_TCP_CLIENTS)
+            s.settimeout(0.5)
+        except OSError as e:
+            return False, '监听失败: %s' % e
+        self.sock = s
+        self.running = True
+        self.server_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self.server_thread.start()
+        self._sys('TCP 服务已启动，监听 %s:%d' % (self.host, self.port))
+        return True, ''
+
+    def stop(self):
+        self.running = False
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        with self.lock:
+            clients = list(self.clients.values())
+        for c in clients:
+            c['stop'].set()
+            try:
+                c['conn'].shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                c['conn'].close()
+            except OSError:
+                pass
+        self._sys('TCP 服务已停止')
+
+    def _accept_loop(self):
+        while self.running:
+            try:
+                conn, addr = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            slot = self._alloc_slot()
+            if slot is None:
+                try:
+                    conn.sendall(b'BUSY: max 32 clients\r\n')
+                except OSError:
+                    pass
+                conn.close()
+                self._sys('拒绝新连接 %s:%d（槽位已满 %d）' % (addr[0], addr[1], MAX_TCP_CLIENTS))
+                continue
+            conn.settimeout(0.5)
+            name = 'NET%02d' % (slot + 1)
+            log = self.log_mgr.get(name, '%s:%d' % (addr[0], addr[1]))
+            stop = threading.Event()
+            with self.lock:
+                self.conn_seq += 1
+                seq = self.conn_seq
+            cli = {'conn': conn, 'addr': addr, 'log': log, 'stop': stop,
+                   'thread': None, 'send_lock': threading.Lock(),
+                   'part_no': None, 'seq': seq}
+            with self.lock:
+                self.clients[slot] = cli
+            t = threading.Thread(target=self._client_loop, args=(slot, cli), daemon=True)
+            cli['thread'] = t
+            t.start()
+            self.ui_q.put(('status', name, 'connected', '%s:%d' % (addr[0], addr[1])))
+            self._sys('%s 接入 %s:%d' % (name, addr[0], addr[1]))
+
+    def _alloc_slot(self):
+        with self.lock:
+            for i in range(MAX_TCP_CLIENTS):
+                if i not in self.clients:
+                    return i
+        return None
+
+    def _client_loop(self, slot, cli):
+        name = 'NET%02d' % (slot + 1)
+        conn = cli['conn']
+        log = cli['log']
+        stop = cli['stop']
+        send_lock = cli['send_lock']
+        pending = bytearray()   # 心跳拆包残留（粘包/半包）
+        while not stop.is_set():
+            try:
+                data = conn.recv(RECV_SIZE)
+                if not data:
+                    break
+                # PART_NO 按连接缓存：同一端口只采集一次，新连接(端口变化)重新采集
+                if cli['part_no'] is None:
+                    partno = extract_part_no(data)
+                    if partno:
+                        cli['part_no'] = partno
+                        log.set_prefix(partno)
+                        self._sys('%s 识别 PART_NO=%s，日志写入该文件' % (name, partno))
+                log.write('RX', data)
+                self.ui_q.put(('data', name, 'RX', data))
+                rows = parse_ble_params(data)
+                if rows:
+                    self.ui_q.put(('params', name, rows))
+                if self.hb_enabled_cb():
+                    ids, pending = extract_hb_ids(data, pending)
+                    for idb in ids:
+                        reply = build_hb_reply(idb)
+                        with send_lock:
+                            try:
+                                conn.sendall(reply)
+                            except OSError:
+                                break
+                        log.write('TX', reply)
+                        self.ui_q.put(('data', name, 'TX', reply))
+                        self._sys('%s 心跳回复 ID=%s' % (name, idb.hex().upper()))
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+        try:
+            conn.close()
+        except OSError:
+            pass
+        with self.lock:
+            if self.clients.get(slot) is cli:
+                self.clients.pop(slot, None)
+        self.ui_q.put(('status', name, 'disconnected', ''))
+        self._sys('%s 断开' % name)
+
+    def list_clients(self):
+        """返回已连设备 [(slot, 'IP:PORT', PART_NO或None, seq), ...]，供 UI 下拉框刷新"""
+        with self.lock:
+            return [(slot, '%s:%d' % (cli['addr'][0], cli['addr'][1]),
+                     cli['part_no'], cli['seq'])
+                    for slot, cli in sorted(self.clients.items())]
+
+    def send(self, slot, data):
+        with self.lock:
+            cli = self.clients.get(slot)
+        if not cli:
+            return False, '无连接'
+        with cli['send_lock']:
+            try:
+                cli['conn'].sendall(data)
+            except OSError as e:
+                return False, str(e)
+        cli['log'].write('TX', data)
+        self.ui_q.put(('data', 'NET%02d' % (slot + 1), 'TX', data))
+        return True, ''
+
+    def _sys(self, msg):
+        self.ui_q.put(('sys', msg))
+
+
+# ==================== 网络页（下拉选设备）====================
+class NetView(ttk.Frame):
+    """单一网络页：下拉选择已连设备，显示区+发送都针对选中设备；每台设备独立缓存。"""
+
+    def __init__(self, parent, send_cb, list_clients_cb, hold_scroll_cb=None):
+        super().__init__(parent)
+        self.send_cb = send_cb
+        self.list_clients_cb = list_clients_cb
+        self.hold_scroll_cb = hold_scroll_cb or (lambda: False)  # 勾选后不自动滚到底
+        self.hex_mode = tk.StringVar(value='HEX')
+        self.target_var = tk.StringVar()
+        self.histories = {}      # addr -> [显示行]
+        self.pending = {}        # addr -> [未刷入 Text 的新行]
+        self.params_by_addr = {} # addr -> BLE 参数解析结果[(index,name,raw,desc)]
+        self.name_to_addr = {}   # 'NET01' -> 'IP:PORT'
+        self.addr_to_slot = {}   # 'IP:PORT' -> slot
+        self.addr_to_partno = {} # 'IP:PORT' -> PART_NO（供快捷发送构造帧）
+        self.label_to_addr = {}  # 下拉框显示文本 -> 'IP:PORT'
+        self.cur_addr = None
+        self.freeze_display = False  # 停止服务时冻结显示，保留最后一屏
+
+        # --- 显示区 ---
+        mid = ttk.Frame(self)
+        mid.pack(fill='both', expand=True, padx=4, pady=(4, 2))
+        self.display = scrolledtext.ScrolledText(
+            mid, wrap='none', height=20,
+            font=('Consolas', 10) if sys.platform == 'win32' else ('Courier New', 10),
+            background='#ffffff', foreground='#1e1e1e', insertbackground='#000000')
+        self.display.pack(fill='both', expand=True)
+        self.display.configure(state='disabled')
+
+        # --- BLE 参数解析面板（显示区下方）---
+        pf = ttk.Frame(mid)
+        pf.pack(fill='x', pady=(4, 0))
+        ttk.Label(pf, text='BLE 参数（0xFF 全部参数回复）:').pack(anchor='w')
+        self.param_tree = ttk.Treeview(
+            pf, columns=('idx', 'name', 'raw', 'desc'), show='headings', height=16)
+        for key, title, width in (('idx', 'Index', 60), ('name', '参数', 150),
+                                  ('raw', '原始值', 250), ('desc', '解析结果', 180)):
+            self.param_tree.heading(key, text=title)
+            self.param_tree.column(key, width=width, anchor='w')
+        self.param_tree.pack(fill='x')
+
+        # --- 发送区（含设备下拉）---
+        bot = ttk.Frame(self)
+        bot.pack(fill='x', padx=4, pady=(2, 4))
+        ttk.Label(bot, text='目标设备:').pack(side='left')
+        self.device_combo = ttk.Combobox(bot, textvariable=self.target_var,
+                                         state='readonly', width=30)
+        self.device_combo.pack(side='left', padx=(2, 6))
+        self.device_combo.bind('<<ComboboxSelected>>', self._on_target_changed)
+        ttk.Label(bot, text='显示:').pack(side='left')
+        ttk.Combobox(bot, textvariable=self.hex_mode, values=['HEX', 'ASCII'],
+                     state='readonly', width=7).pack(side='left', padx=(2, 8))
+        self.entry = ttk.Entry(bot)
+        self.entry.pack(side='left', fill='x', expand=True)
+        self.entry.bind('<Return>', lambda e: self._on_send())
+        ttk.Button(bot, text='发送', command=self._on_send, width=7).pack(side='left', padx=(4, 2))
+        ttk.Button(bot, text='清屏', command=self._clear, width=6).pack(side='left', padx=2)
+
+    def freeze(self):
+        """停止服务：冻结显示，保留最后一屏内容和所有缓存"""
+        self.freeze_display = True
+
+    def unfreeze(self):
+        """启动服务：解冻，恢复正常同步"""
+        self.freeze_display = False
+
+    def sync_clients(self):
+        """
+        同步已连设备：同一 PART_NO 只保留最新端口（连接序号最大），
+        掉线端口的缓存清掉，避免重连时堆积；显示 PART_NO / IP:PORT。
+        停止服务期间冻结：不清缓存、不清显示、不动下拉框。
+        """
+        if self.freeze_display:
+            return
+        clients = self.list_clients_cb()      # [(slot, addr, partno, seq)]
+        prev_partno = self.addr_to_partno.get(self.cur_addr)
+
+        # 按设备分组，同一 PART_NO 只留最新连接
+        by_dev = {}
+        for slot, addr, partno, seq in clients:
+            key = partno or ('ADDR:' + addr)   # 未识别时用 addr 临时区分
+            if key not in by_dev or seq > by_dev[key][3]:
+                by_dev[key] = (slot, addr, partno, seq)
+        shown = sorted(by_dev.values(), key=lambda x: x[0])
+        shown_addrs = set(x[1] for x in shown)
+        all_addrs = set(x[1] for x in clients)
+
+        # 路由映射覆盖所有在线槽位（被去重淘汰的连接仍要能收到数据）
+        self.name_to_addr = {}
+        self.addr_to_slot = {}
+        self.addr_to_partno = {}
+        for slot, addr, partno, seq in clients:
+            self.name_to_addr['NET%02d' % (slot + 1)] = addr
+            self.addr_to_slot[addr] = slot
+            self.addr_to_partno[addr] = partno
+
+        # 清理真正掉线端口的缓存，防止反复重连堆积。
+        # 注意：当前无任何在线设备（停止服务）时不清，保留最后一屏显示。
+        if all_addrs:
+            for store in (self.histories, self.pending, self.params_by_addr):
+                for k in list(store):
+                    if k not in all_addrs:
+                        store.pop(k, None)
+
+        # 下拉框只列每台设备的最新端口
+        self.label_to_addr = {}
+        label_of_addr = {}
+        labels, addrs = [], []
+        for slot, addr, partno, seq in shown:
+            label = '%s / %s' % (partno or '----', addr)
+            self.label_to_addr[label] = addr
+            label_of_addr[addr] = label
+            labels.append(label)
+            addrs.append(addr)
+        self.device_combo['values'] = labels
+
+        if not addrs:
+            # 无在线设备时保留最后一屏（停止服务 / 重启后等待设备接入）。
+            # 显示区内容不主动清空，等真正有新设备接入时再切换。
+            self.cur_addr = None
+            self.target_var.set('')
+            return
+
+        if self.cur_addr not in shown_addrs:
+            # 选中的端口被淘汰/掉线：优先切到同一设备的最新端口，否则第一台
+            target = None
+            if prev_partno:
+                target = next((a for _, a, p, _ in shown if p == prev_partno), None)
+            self.cur_addr = target or addrs[0]
+            self.target_var.set(label_of_addr[self.cur_addr])
+            self._redraw_display()
+            self._redraw_params()
+        else:
+            # 标签变化（PART_NO 采集完成）只刷新文本，不重绘历史
+            cur_label = label_of_addr.get(self.cur_addr)
+            if cur_label and self.target_var.get() != cur_label:
+                self.target_var.set(cur_label)
+
+    def _on_target_changed(self, event=None):
+        addr = self.label_to_addr.get(self.target_var.get())
+        if not addr or addr == self.cur_addr:
+            return
+        self.cur_addr = addr
+        self._redraw_display()
+        self._redraw_params()
+
+    def set_params(self, addr, rows):
+        """保存某设备的 BLE 参数解析结果；若是当前设备则立即刷新面板"""
+        self.params_by_addr[addr] = rows
+        if addr == self.cur_addr:
+            self._redraw_params()
+
+    def _redraw_params(self):
+        for item in self.param_tree.get_children():
+            self.param_tree.delete(item)
+        for row in self.params_by_addr.get(self.cur_addr) or []:
+            self.param_tree.insert('', 'end', values=row)
+
+    def _redraw_display(self):
+        self.display.configure(state='normal')
+        self.display.delete('1.0', 'end')
+        lines = self.histories.get(self.cur_addr, []) if self.cur_addr else []
+        if lines:
+            self.display.insert('end', '\n'.join(lines) + '\n')
+        self.display.configure(state='disabled')
+        if self.cur_addr:
+            self.pending[self.cur_addr] = []
+        if not self.hold_scroll_cb():
+            self.display.see('end')
+
+    def queue_data(self, name, direction, data):
+        addr = self.name_to_addr.get(name)
+        if not addr:
+            return
+        if self.hex_mode.get() == 'HEX':
+            s = ' '.join('%02X' % b for b in data)
+        else:
+            s = data.decode('utf-8', errors='replace').replace('\r', '\\r').replace('\n', '\\n')
+        arrow = '<<' if direction == 'RX' else '>>'
+        line = '%s %s %s' % (datetime.datetime.now().strftime('%H:%M:%S'), arrow, s)
+        h = self.histories.setdefault(addr, [])
+        h.append(line)
+        if len(h) > MAX_DISPLAY_LINES:
+            del h[:-MAX_DISPLAY_LINES]
+        if addr == self.cur_addr:
+            self.pending.setdefault(addr, []).append(line)
+
+    def flush_display(self):
+        if not self.cur_addr:
+            return
+        new = self.pending.get(self.cur_addr, [])
+        if not new:
+            return
+        self.pending[self.cur_addr] = []
+        self.display.configure(state='normal')
+        self.display.insert('end', '\n'.join(new) + '\n')
+        lines = int(self.display.index('end-1c').split('.')[0])
+        if lines > MAX_DISPLAY_LINES:
+            self.display.delete('1.0', '%d.0' % (lines - MAX_DISPLAY_LINES))
+        self.display.configure(state='disabled')
+        if not self.hold_scroll_cb():
+            self.display.see('end')
+
+    def send_bytes(self, data):
+        """向当前下拉框选中的设备发送原始字节（快捷按钮复用此路径）"""
+        if self.cur_addr is None:
+            messagebox.showwarning('提示', '没有已连接的设备', parent=self)
+            return False
+        slot = self.addr_to_slot.get(self.cur_addr)
+        ok, err = self.send_cb(slot, data)
+        if not ok:
+            messagebox.showwarning('发送失败', err, parent=self)
+        return ok
+
+    def _on_send(self):
+        raw = self.entry.get()
+        if not raw:
+            return
+        try:
+            data = bytes.fromhex(raw) if self.hex_mode.get() == 'HEX' else raw.encode('utf-8')
+        except ValueError as e:
+            messagebox.showerror('输入错误', 'HEX 格式错误: %s' % e, parent=self)
+            return
+        if self.send_bytes(data):
+            self.entry.delete(0, 'end')
+
+    def _clear(self):
+        if self.cur_addr:
+            self.histories[self.cur_addr] = []
+        self.display.configure(state='normal')
+        self.display.delete('1.0', 'end')
+        self.display.configure(state='disabled')
+
+
+# ==================== 主窗口 ====================
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.root.title('网络调试助手  |  TCP Server x32')
+        self.root.geometry('1100x860')
+        self.q = queue.Queue()
+        self.log_mgr = LogManager(LOG_DIR)
+        self.hb_enabled = False   # 回复心跳勾选状态（普通 bool，供网络线程安全读取）
+        self.hold_scroll = False  # 保持滚动位置勾选状态
+        self.tcp = TCPServer('0.0.0.0', DEFAULT_TCP_PORT, self.q, self.log_mgr,
+                             hb_enabled_cb=lambda: self.hb_enabled)
+        self._build_ui()
+        self.root.protocol('WM_DELETE_WINDOW', self._on_close)
+        self.root.after(UI_POLL_MS, self._poll)
+
+    def _build_ui(self):
+        # 顶部全局栏
+        bar = ttk.Frame(self.root)
+        bar.pack(fill='x', padx=6, pady=6)
+        ttk.Label(bar, text='TCP 端口:').pack(side='left')
+        self.port_var = tk.StringVar(value=str(DEFAULT_TCP_PORT))
+        ttk.Entry(bar, textvariable=self.port_var, width=7).pack(side='left', padx=(2, 6))
+        self.tcp_btn = ttk.Button(bar, text='启动服务', command=self._toggle_tcp, width=11)
+        self.tcp_btn.pack(side='left')
+        self.hb_var = tk.BooleanVar(value=False)
+        ttk.Button(bar, text='刷新IP', command=self._refresh_ips, width=8).pack(side='left', padx=6)
+        ttk.Label(bar, text='绑定网卡:').pack(side='left')
+        self.bind_var = tk.StringVar(value='0.0.0.0（全部网卡）')
+        self.bind_combo = ttk.Combobox(bar, textvariable=self.bind_var,
+                                       state='readonly', width=22)
+        self.bind_combo.pack(side='left', padx=(2, 6))
+        ttk.Checkbutton(bar, text='回复心跳', variable=self.hb_var,
+                        command=self._on_hb_toggle).pack(side='left', padx=(8, 2))
+        self.hold_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text='保持滚动位置', variable=self.hold_var,
+                        command=self._on_hold_toggle).pack(side='left', padx=(8, 2))
+
+        # 右上角：截图按钮（截取整个窗口放剪贴板）
+        self.snap_btn = ttk.Button(bar, text='截图', width=6,
+                                   command=self._on_screenshot)
+        self.snap_btn.pack(side='right', padx=(4, 0))
+
+        # 右上角：HEX 进制转换小工具
+        conv = ttk.LabelFrame(bar, text='进制转换')
+        conv.pack(side='right', padx=(4, 0))
+        self.conv_var = tk.StringVar()
+        cve = ttk.Entry(conv, textvariable=self.conv_var, width=8)
+        cve.pack(side='left', padx=(4, 2), pady=3)
+        cve.bind('<KeyRelease>', self._on_conv_input)
+        ttk.Label(conv, text='(10) →').pack(side='left')
+        self.conv_hex_var = tk.StringVar(value='HEX: -')
+        ttk.Label(conv, textvariable=self.conv_hex_var, width=10,
+                  foreground='#0066cc').pack(side='left')
+
+        # 第二行：本机 IP 清单
+        ipbar = ttk.Frame(self.root)
+        ipbar.pack(fill='x', padx=6, pady=(0, 6))
+        ttk.Label(ipbar, text='本机 IP:').pack(side='left')
+        self.ip_label = ttk.Label(ipbar, text='', foreground='#0066cc')
+        self.ip_label.pack(side='left')
+        self._refresh_ips()
+
+        # 网络页
+        self.net_view = NetView(
+            self.root,
+            send_cb=lambda slot, data: self.tcp.send(slot, data),
+            list_clients_cb=self.tcp.list_clients,
+            hold_scroll_cb=lambda: self.hold_scroll)
+        self.net_view.pack(fill='both', expand=True, padx=6, pady=(0, 6))
+
+        # 参数操作栏（底部）
+        quick_bar = ttk.Frame(self.root)
+        quick_bar.pack(fill='x', padx=6, pady=(2, 6))
+        ttk.Button(quick_bar, text='读取BLE 参数', width=14,
+                   command=self._quick_send).pack(side='left')
+        ttk.Label(quick_bar, text='参数:').pack(side='left', padx=(8, 2))
+        self.set_param_var = tk.StringVar()
+        self.set_param_combo = ttk.Combobox(
+            quick_bar, textvariable=self.set_param_var, state='readonly', width=20)
+        self.set_param_combo['values'] = [
+            '0x%02X %s' % (idx, name) for idx, (name, _) in BLE_PARAM_SPEC.items()]
+        self.set_param_combo.current(3)   # 默认 0x12 iBeacon发送周期
+        self.set_param_combo.pack(side='left', padx=(2, 6))
+        ttk.Label(quick_bar, text='值(HEX):').pack(side='left')
+        self.set_value_entry = ttk.Entry(quick_bar, width=26)
+        self.set_value_entry.pack(side='left', padx=(2, 2))
+        self.set_value_entry.bind('<Return>', lambda e: self._set_param())
+        ttk.Button(quick_bar, text='设置参数', width=10,
+                   command=self._set_param).pack(side='left', padx=(6, 2))
+
+    def _set_param(self):
+        """按当前设备 PART_NO 构造 0x89 帧，发送选中的参数值"""
+        partno = self.net_view.addr_to_partno.get(self.net_view.cur_addr)
+        if not partno:
+            messagebox.showwarning('提示', '当前设备尚未识别 PART_NO，无法设置参数',
+                                   parent=self.root)
+            return
+        label = self.set_param_var.get()
+        try:
+            index = int(label.split()[0], 16)
+        except (ValueError, IndexError):
+            messagebox.showwarning('提示', '请先选择要设置的参数', parent=self.root)
+            return
+        raw = self.set_value_entry.get().strip()
+        try:
+            params = bytes.fromhex(raw)
+        except ValueError as e:
+            messagebox.showerror('输入错误', 'HEX 格式错误: %s' % e, parent=self.root)
+            return
+        expect = BLE_PARAM_SPEC[index][1]
+        if len(params) != expect:
+            messagebox.showwarning(
+                '输入错误',
+                '%s 需要 %d 字节，当前输入 %d 字节' % (
+                    BLE_PARAM_SPEC[index][0], expect, len(params)),
+                parent=self.root)
+            return
+        frame = build_89_set_frame(partno, index, params)
+        if self.net_view.send_bytes(frame):
+            self.q.put(('sys', '设置BLE参数 -> %s [%s] %s = %s' % (
+                self.net_view.cur_addr, partno, label, params.hex().upper())))
+
+    def _quick_send(self):
+        """按当前选中设备的 PART_NO 生成 0x88 查询帧并发送"""
+        partno = self.net_view.addr_to_partno.get(self.net_view.cur_addr)
+        frame = build_88_query_frame(partno)
+        if frame is None:
+            messagebox.showwarning('提示', '当前设备尚未识别 PART_NO，无法构造读取帧',
+                                   parent=self.root)
+            return
+        if self.net_view.send_bytes(frame):
+            self.q.put(('sys', '读取BLE 参数 -> %s [%s]' % (
+                self.net_view.cur_addr, partno)))
+
+    def _on_hb_toggle(self):
+        self.hb_enabled = bool(self.hb_var.get())
+        self.q.put(('sys', '回复心跳已%s' % ('开启' if self.hb_enabled else '关闭')))
+
+    def _on_hold_toggle(self):
+        self.hold_scroll = bool(self.hold_var.get())
+        self.q.put(('sys', '保持滚动位置已%s' % ('开启' if self.hold_scroll else '关闭')))
+
+    def _on_conv_input(self, event=None):
+        """十进制输入框实时转 HEX 字节"""
+        hx = dec_to_hex_byte(self.conv_var.get())
+        self.conv_hex_var.set('HEX: %s' % hx if hx is not None else 'HEX: -')
+
+    def _on_screenshot(self):
+        """截取整个窗口放入剪贴板，可直接 Ctrl+V 粘贴"""
+        ok, err = capture_window_to_clipboard(self.root)
+        if ok:
+            self.q.put(('sys', '截图已复制到剪贴板，可直接粘贴'))
+        else:
+            messagebox.showerror('截图失败', err, parent=self.root)
+
+    def _toggle_tcp(self):
+        if self.tcp.running:
+            self.net_view.freeze()   # 停止服务前冻结显示，保留最后一屏
+            self.tcp.stop()
+            self.tcp_btn.configure(text='启动服务')
+        else:
+            try:
+                port = int(self.port_var.get())
+            except ValueError:
+                messagebox.showerror('错误', '端口必须是数字')
+                return
+            self.tcp.port = port
+            self.tcp.host = self.bind_var.get().split('（')[0]
+            ok, err = self.tcp.start()
+            if ok:
+                self.net_view.unfreeze()   # 重新启动，恢复正常同步
+                self.tcp_btn.configure(text='停止服务')
+            else:
+                messagebox.showerror('错误', err, parent=self.root)
+
+    def _refresh_ips(self):
+        ips = get_local_ips()
+        if ips:
+            parts = ['%s%s' % (ip, '（主）' if i == 0 else '') for i, ip in enumerate(ips)]
+            self.ip_label.configure(text='   '.join(parts))
+        else:
+            self.ip_label.configure(text='未检测到网卡 IP')
+        options = ['0.0.0.0（全部网卡）'] + [
+            '%s%s' % (ip, '（主）' if i == 0 else '') for i, ip in enumerate(ips)]
+        cur = self.bind_var.get()
+        self.bind_combo['values'] = options
+        if not any(o.startswith(cur.split('（')[0]) for o in options):
+            self.bind_var.set(options[0])
+
+    def _write_sys(self, msg):
+        """系统消息写入 logs/日期/小时/system.log（界面不再显示）"""
+        try:
+            now = datetime.datetime.now()
+            hour_dir = os.path.join(LOG_DIR, now.strftime('%Y%m%d'), now.strftime('%H'))
+            os.makedirs(hour_dir, exist_ok=True)
+            path = os.path.join(hour_dir, 'system.log')
+            with open(path, 'a', encoding='utf-8') as f:
+                f.write('%s %s\n' % (now.strftime('%Y-%m-%d %H:%M:%S'), msg))
+        except OSError:
+            pass
+
+    def _poll(self):
+        for _ in range(2000):
+            try:
+                msg = self.q.get_nowait()
+            except queue.Empty:
+                break
+            kind = msg[0]
+            if kind == 'data':
+                _, name, direction, data = msg
+                self.net_view.queue_data(name, direction, data)
+            elif kind == 'status':
+                pass   # 只打标记，循环结束后统一同步一次，避免重连风暴时反复重绘
+            elif kind == 'params':
+                _, name, rows = msg
+                addr = self.net_view.name_to_addr.get(name)
+                if addr:
+                    self.net_view.set_params(addr, rows)
+            elif kind == 'sys':
+                self._write_sys(msg[1])
+        self.net_view.sync_clients()
+        self.net_view.flush_display()
+        self.root.after(UI_POLL_MS, self._poll)
+
+    def _on_close(self):
+        if not messagebox.askokcancel('退出', '退出将断开所有连接，日志已自动保存。继续？'):
+            return
+        self.tcp.stop()
+        self.log_mgr.shutdown()
+        self.root.destroy()
+
+
+def _enable_dpi_awareness():
+    """让进程感知 DPI：tkinter 坐标与屏幕物理像素一致，截图 bbox 不再偏移。
+    必须在创建 Tk 窗口之前调用。"""
+    if sys.platform != 'win32':
+        return
+    import ctypes
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)   # SYSTEM_DPI_AWARE
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+if __name__ == '__main__':
+    _enable_dpi_awareness()
+    root = tk.Tk()
+    try:
+        root.iconbitmap(_res_path('app.ico'))
+    except Exception:
+        pass
+    App(root)
+    root.mainloop()
