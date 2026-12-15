@@ -5,6 +5,7 @@ __pycache__/
 NetDebugger_V1.0.exe
 NetDebugger.exe
 *.exe.bak
+ip_scan_*.csv
 NetDebugger_V1.0.v*.exe
 *.update.exe
 logs/
