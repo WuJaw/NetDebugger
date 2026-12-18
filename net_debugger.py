@@ -1068,7 +1068,16 @@ class DeviceView(ttk.Frame):
 
 
 class NetTabs(ttk.Frame):
-    """设备标签页管理：连接自动建页签、掉线自动删除、重连复用；按 addr 路由数据。"""
+    """设备标签栏管理：连接自动建标签、掉线自动删除、重连复用。
+    标签按可用宽度自动换行，所有标签完整可见（不出现左右滚动箭头）。"""
+
+    TAB_FONT = (('Consolas', 9) if sys.platform == 'win32' else ('Courier New', 9))
+    TAB_FONT_SEL = (('Consolas', 9, 'bold') if sys.platform == 'win32'
+                    else ('Courier New', 9, 'bold'))
+    TAB_BG = '#f0f0f0'
+    TAB_BG_SEL = '#dceaf7'
+    TAB_FG = '#1e1e1e'
+    TAB_FG_SEL = '#0057b8'
 
     def __init__(self, parent, send_cb, list_clients_cb, hold_scroll_cb=None):
         super().__init__(parent)
@@ -1081,9 +1090,19 @@ class NetTabs(ttk.Frame):
         self.addr_to_partno = {} # 'IP:PORT' -> PART_NO 或 None
         self.addr_to_view = {}   # 'IP:PORT' -> DeviceView（含被去重淘汰的连接）
         self.freeze_display = False
+        self.tab_buttons = {}    # dev_key -> tk.Label（可点击标签）
+        self.selected_key = None
+        self._tab_rows = []      # 换行用的行 Frame
+        self._last_tab_width = 0
 
-        self.nb = ttk.Notebook(self)
-        self.nb.pack(fill='both', expand=True, padx=6, pady=(0, 6))
+        # 顶部：可换行标签栏
+        self.tabarea = ttk.Frame(self)
+        self.tabarea.pack(fill='x', padx=6, pady=(6, 2))
+        self.tabarea.bind('<Configure>', self._on_tabarea_configure)
+
+        # 下方：内容区，同一时刻只挂载当前选中设备的 DeviceView
+        self.content = ttk.Frame(self)
+        self.content.pack(fill='both', expand=True, padx=6, pady=(0, 6))
 
     def freeze(self):
         """停止服务：冻结标签页，保留最后一屏和所有缓存"""
@@ -1091,6 +1110,59 @@ class NetTabs(ttk.Frame):
 
     def unfreeze(self):
         self.freeze_display = False
+
+    def _on_tabarea_configure(self, event=None):
+        # 只在宽度变化时重排（换行导致高度变化，忽略以免递归）
+        self._relayout_tabs(force=False)
+
+    def _relayout_tabs(self, force=False):
+        """按可用宽度把标签排到多行，保证每个标签完整可见。"""
+        width = self.tabarea.winfo_width()
+        if width <= 1:
+            return   # 尚未映射
+        if not force and width == self._last_tab_width:
+            return
+        self._last_tab_width = width
+        for row in self._tab_rows:
+            row.destroy()
+        self._tab_rows = []
+        if not self.tab_buttons:
+            return
+        avail = max(60, width - 10)
+        row = None
+        used = 0
+        for key, view in self.views.items():
+            btn = self.tab_buttons.get(key)
+            if btn is None:
+                continue
+            bw = btn.winfo_reqwidth() + 6
+            if row is None or (used + bw > avail and used > 0):
+                row = tk.Frame(self.tabarea)
+                row.pack(fill='x', anchor='w')
+                self._tab_rows.append(row)
+                used = 0
+            btn.pack(in_=row, side='left', padx=3, pady=1)
+            used += bw
+
+    def _select_tab(self, key):
+        """切换当前显示的设备页，并高亮对应标签。"""
+        if key not in self.views:
+            return
+        self.selected_key = key
+        for k, view in self.views.items():
+            if k == key:
+                if not view.winfo_ismapped():
+                    view.pack(fill='both', expand=True)
+                    view.redraw()   # 首次显示时重放历史 + 参数
+            else:
+                view.pack_forget()
+        for k, btn in self.tab_buttons.items():
+            sel = (k == key)
+            btn.configure(
+                relief=('sunken' if sel else 'raised'),
+                background=(self.TAB_BG_SEL if sel else self.TAB_BG),
+                foreground=(self.TAB_FG_SEL if sel else self.TAB_FG),
+                font=(self.TAB_FONT_SEL if sel else self.TAB_FONT))
 
     def _find_reusable(self, key, addr, partno, addrs):
         """找可复用的页签：同 dev_key / 同 PART_NO / addr 有交集（重连换端口）。"""
@@ -1107,10 +1179,12 @@ class NetTabs(ttk.Frame):
         return None, None
 
     def sync_clients(self):
-        """按当前在线连接同步页签：新设备建页签、掉线删页签、重连复用。"""
+        """按当前在线连接同步标签：新设备建标签、掉线删标签、重连复用。"""
         if self.freeze_display:
             return
         clients = self.list_clients_cb()   # [(slot, addr, partno, seq)]
+        prev_sel = self.selected_key
+
         # 路由映射覆盖所有在线连接（被去重淘汰的连接也要能收到数据）
         self.name_to_addr = {}
         self.addr_to_slot = {}
@@ -1128,6 +1202,7 @@ class NetTabs(ttk.Frame):
                 by_dev[key] = (slot, addr, partno, seq)
 
         self.addr_to_view = {}
+        tabs_changed = False
         for key, (slot, addr, partno, seq) in by_dev.items():
             # 该设备（同 key）在当前所有连接里出现的 addr
             addrs = set()
@@ -1136,30 +1211,56 @@ class NetTabs(ttk.Frame):
                     addrs.add(a2)
             old_key, view = self._find_reusable(key, addr, partno, addrs)
             if view is None:
-                view = DeviceView(self.nb, key, self.send_cb, self.hold_scroll_cb)
+                view = DeviceView(self.content, key, self.send_cb, self.hold_scroll_cb)
                 self.views[key] = view
-                self.nb.add(view, text=view.title())
+                btn = tk.Label(self.tabarea, text=view.title(), cursor='hand2',
+                               relief='raised', background=self.TAB_BG,
+                               foreground=self.TAB_FG, font=self.TAB_FONT)
+                btn.bind('<Button-1>', lambda e, k=key: self._select_tab(k))
+                self.tab_buttons[key] = btn
+                tabs_changed = True
+                if self.selected_key is None:
+                    self.selected_key = key
             elif old_key != key:
-                # PART_NO 从识别前迁移到识别后：换字典 key，页签对象复用
+                # PART_NO 从识别前迁移到识别后：换字典 key，标签/页签对象复用
                 self.views.pop(old_key, None)
                 self.views[key] = view
                 view.dev_key = key
+                btn = self.tab_buttons.pop(old_key, None)
+                if btn is not None:
+                    self.tab_buttons[key] = btn
+                    btn.bind('<Button-1>', lambda e, k=key: self._select_tab(k))
+                if self.selected_key == old_key:
+                    self.selected_key = key
+                tabs_changed = True
             view.bind_client(addr, slot, partno)
-            self.nb.tab(view, text=view.title())
+            btn = self.tab_buttons.get(key)
+            if btn is not None and btn.cget('text') != view.title():
+                btn.configure(text=view.title())
+                tabs_changed = True
             # 被去重淘汰的连接也路由到本页签
             for s2, a2, p2, _ in clients:
                 if (p2 or ('ADDR:' + a2)) == key:
                     self.addr_to_view[a2] = view
 
-        # 掉线设备：该 dev_key 已无在线连接 → 删除页签
+        # 掉线设备：该 dev_key 已无在线连接 → 删除标签和页签
         for key in list(self.views):
             if key not in by_dev:
                 view = self.views.pop(key)
-                try:
-                    self.nb.forget(view)
-                except tk.TclError:
-                    pass
+                btn = self.tab_buttons.pop(key, None)
+                if btn is not None:
+                    btn.destroy()
                 view.destroy()
+                if self.selected_key == key:
+                    self.selected_key = None
+                tabs_changed = True
+
+        if self.selected_key is None and self.views:
+            self.selected_key = next(iter(self.views))
+        if tabs_changed or self.selected_key != prev_sel:
+            if self.selected_key is not None:
+                self._select_tab(self.selected_key)
+            self._relayout_tabs(force=True)
 
     def queue_data(self, name, direction, data):
         addr = self.name_to_addr.get(name)
@@ -1178,14 +1279,8 @@ class NetTabs(ttk.Frame):
             view.flush_display()
 
     def current_view(self):
-        """当前选中页签对应的 DeviceView；无页签返回 None。"""
-        sel = self.nb.select()
-        if not sel:
-            return None
-        for view in self.views.values():
-            if str(view) == sel:
-                return view
-        return None
+        """当前选中标签对应的 DeviceView；无设备返回 None。"""
+        return self.views.get(self.selected_key)
 
     def has_devices(self):
         return bool(self.views)
