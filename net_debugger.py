@@ -949,7 +949,7 @@ class NetView(ttk.Frame):
         mid = ttk.Frame(self)
         mid.pack(fill='both', expand=True, padx=4, pady=(4, 2))
         self.display = scrolledtext.ScrolledText(
-            mid, wrap='none', height=20,
+            mid, wrap='none', height=12,
             font=('Consolas', 10) if sys.platform == 'win32' else ('Courier New', 10),
             background='#ffffff', foreground='#1e1e1e', insertbackground='#000000')
         self.display.pack(fill='both', expand=True)
@@ -960,7 +960,7 @@ class NetView(ttk.Frame):
         pf.pack(fill='x', pady=(4, 0))
         ttk.Label(pf, text='BLE 参数（0xFF 全部参数回复）:').pack(anchor='w')
         self.param_tree = ttk.Treeview(
-            pf, columns=('idx', 'name', 'raw', 'desc'), show='headings', height=16)
+            pf, columns=('idx', 'name', 'raw', 'desc'), show='headings', height=10)
         for key, title, width in (('idx', 'Index', 60), ('name', '参数', 150),
                                   ('raw', '原始值', 250), ('desc', '解析结果', 180)):
             self.param_tree.heading(key, text=title)
@@ -1343,7 +1343,14 @@ class App:
     def __init__(self, root):
         self.root = root
         self.root.title('网络调试助手  |  TCP Server x32')
-        self.root.geometry('1100x860')
+        # 窗口按屏幕自适应：不超过工作区，留出任务栏余量并居中。
+        # 避免低分辨率屏上底部发送区被挤出窗口。
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        win_w = min(1100, max(760, sw - 40))
+        win_h = min(860, max(560, sh - 100))
+        x = max(0, (sw - win_w) // 2)
+        y = max(0, (sh - win_h) // 2)
+        self.root.geometry('%dx%d+%d+%d' % (win_w, win_h, x, y))
         self.q = queue.Queue()
         self.log_mgr = LogManager(LOG_DIR)
         self.hb_enabled = False   # 回复心跳勾选状态（普通 bool，供网络线程安全读取）
