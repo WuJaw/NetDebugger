@@ -953,17 +953,7 @@ class DeviceView(ttk.Frame):
         self.display.pack(fill='both', expand=True)
         self.display.configure(state='disabled')
 
-        # --- BLE 参数解析面板 ---
-        pf = ttk.Frame(mid)
-        pf.pack(fill='x', pady=(4, 0))
-        ttk.Label(pf, text='BLE 参数（0xFF 全部参数回复）:').pack(anchor='w')
-        self.param_tree = ttk.Treeview(
-            pf, columns=('idx', 'name', 'raw', 'desc'), show='headings', height=10)
-        for key, title, width in (('idx', 'Index', 60), ('name', '参数', 150),
-                                  ('raw', '原始值', 250), ('desc', '解析结果', 180)):
-            self.param_tree.heading(key, text=title)
-            self.param_tree.column(key, width=width, anchor='w')
-        self.param_tree.pack(fill='x')
+        # BLE 参数表已移到独立窗口「校准蓝牙参数设置」，此处只保留解析数据 self.params
 
         # --- 发送区（无目标设备下拉）---
         bot = ttk.Frame(self)
@@ -1017,26 +1007,19 @@ class DeviceView(ttk.Frame):
             self.display.see('end')
 
     def redraw(self):
-        """页签首次显示时重放历史 + 参数。"""
+        """页签首次显示时重放历史。参数由独立窗口负责显示。"""
         self.display.configure(state='normal')
         self.display.delete('1.0', 'end')
         if self.hist:
             self.display.insert('end', '\n'.join(self.hist) + '\n')
         self.display.configure(state='disabled')
         self.pending = []
-        for item in self.param_tree.get_children():
-            self.param_tree.delete(item)
-        for row in self.params:
-            self.param_tree.insert('', 'end', values=row)
         if not self.hold_scroll_cb():
             self.display.see('end')
 
     def set_params(self, rows):
+        """缓存解析结果，供独立参数窗口按当前标签读取。"""
         self.params = rows
-        for item in self.param_tree.get_children():
-            self.param_tree.delete(item)
-        for row in rows:
-            self.param_tree.insert('', 'end', values=row)
 
     def send_bytes(self, data):
         if self.slot is None:
@@ -1465,6 +1448,152 @@ class IPScannerWindow:
         self.win.after(120, self._poll)
 
 
+class BleParamWindow:
+    """独立窗口「校准蓝牙参数设置」：显示/读取/设置当前选中设备的 BLE 参数。
+    窗口由 App 持有单实例，内容随主界面当前标签页自动切换。"""
+
+    def __init__(self, parent, tabs, sys_q):
+        self.tabs = tabs
+        self.sys_q = sys_q
+        self.win = tk.Toplevel(parent)
+        self.win.title('校准蓝牙参数设置')
+        self.win.geometry('720x520')
+        self.win.transient(parent)
+        self._cur_view = None       # 当前显示的设备页（跟随标签切换）
+        self._shown_sig = None      # 避免无变化时反复重绘
+        self._closed = False
+
+        self.dev_var = tk.StringVar(value='（未连接设备）')
+        top = ttk.Frame(self.win)
+        top.pack(fill='x', padx=8, pady=(8, 4))
+        ttk.Label(top, text='当前设备:', font=('Consolas', 10, 'bold')).pack(side='left')
+        ttk.Label(top, textvariable=self.dev_var, foreground='#0057b8',
+                  font=('Consolas', 10)).pack(side='left', padx=(4, 0))
+
+        # 参数表
+        pf = ttk.Frame(self.win)
+        pf.pack(fill='both', expand=True, padx=8, pady=4)
+        ttk.Label(pf, text='BLE 参数（点击「读取BLE参数」获取全部参数）:').pack(anchor='w')
+        cols = ('idx', 'name', 'raw', 'desc')
+        self.tree = ttk.Treeview(pf, columns=cols, show='headings', height=14)
+        for key, title, width in (('idx', 'Index', 70), ('name', '参数', 180),
+                                  ('raw', '原始值', 260), ('desc', '解析结果', 200)):
+            self.tree.heading(key, text=title)
+            self.tree.column(key, width=width, anchor='w')
+        self.tree.pack(fill='both', expand=True)
+
+        # 读取 / 设置 操作栏
+        bar = ttk.Frame(self.win)
+        bar.pack(fill='x', padx=8, pady=(4, 8))
+        ttk.Button(bar, text='读取BLE参数', width=13,
+                   command=self._read_params).pack(side='left')
+        ttk.Label(bar, text='参数:').pack(side='left', padx=(10, 2))
+        self.set_param_var = tk.StringVar()
+        self.set_param_combo = ttk.Combobox(
+            bar, textvariable=self.set_param_var, state='readonly', width=22)
+        self.set_param_combo['values'] = [
+            '0x%02X %s' % (idx, name) for idx, (name, _) in BLE_PARAM_SPEC.items()]
+        self.set_param_combo.current(3)   # 默认 0x12 iBeacon发送周期
+        self.set_param_combo.pack(side='left', padx=(2, 6))
+        ttk.Label(bar, text='值(HEX):').pack(side='left')
+        self.set_value_entry = ttk.Entry(bar, width=22)
+        self.set_value_entry.pack(side='left', padx=(2, 2))
+        self.set_value_entry.bind('<Return>', lambda e: self._set_param())
+        ttk.Button(bar, text='设置参数', width=10,
+                   command=self._set_param).pack(side='left', padx=(6, 2))
+
+        self.win.protocol('WM_DELETE_WINDOW', self.close)
+        self._sync()   # 立即显示当前标签设备
+        self.win.after(150, self._poll)
+
+    def _current(self):
+        """当前选中的设备页（跟随主界面标签切换）。"""
+        return self.tabs.current_view()
+
+    def _sync(self, force=False):
+        """把参数表同步成当前选中设备的参数；设备切换或参数变化才重绘。"""
+        view = self._current()
+        if view is None:
+            self._cur_view = None
+            self.dev_var.set('（未连接设备）')
+            sig = None
+        else:
+            self._cur_view = view
+            self.dev_var.set('%s / %s' % (view.partno or '----', view.addr or '-'))
+            sig = (id(view), view.partno, view.addr, tuple(tuple(r) for r in view.params))
+        if force or sig != self._shown_sig:
+            self._shown_sig = sig
+            for item in self.tree.get_children():
+                self.tree.delete(item)
+            if view is not None:
+                for row in view.params:
+                    self.tree.insert('', 'end', values=row)
+
+    def _poll(self):
+        if self._closed:
+            return
+        try:
+            self._sync()
+        except tk.TclError:
+            self._closed = True
+            return
+        self.win.after(150, self._poll)
+
+    def _read_params(self):
+        view = self._current()
+        if view is None:
+            messagebox.showwarning('提示', '当前没有已连接的设备页签', parent=self.win)
+            return
+        frame = build_88_query_frame(view.partno)
+        if frame is None:
+            messagebox.showwarning('提示', '当前设备尚未识别 PART_NO，无法构造读取帧',
+                                   parent=self.win)
+            return
+        if view.send_bytes(frame):
+            self.sys_q.put(('sys', '读取BLE 参数 -> %s [%s]' % (view.addr, view.partno)))
+
+    def _set_param(self):
+        view = self._current()
+        if view is None:
+            messagebox.showwarning('提示', '当前没有已连接的设备页签', parent=self.win)
+            return
+        if not view.partno:
+            messagebox.showwarning('提示', '当前设备尚未识别 PART_NO，无法设置参数',
+                                   parent=self.win)
+            return
+        label = self.set_param_var.get()
+        try:
+            index = int(label.split()[0], 16)
+        except (ValueError, IndexError):
+            messagebox.showwarning('提示', '请先选择要设置的参数', parent=self.win)
+            return
+        raw = self.set_value_entry.get().strip()
+        try:
+            params = bytes.fromhex(raw)
+        except ValueError as e:
+            messagebox.showerror('输入错误', 'HEX 格式错误: %s' % e, parent=self.win)
+            return
+        expect = BLE_PARAM_SPEC[index][1]
+        if len(params) != expect:
+            messagebox.showwarning(
+                '输入错误',
+                '%s 需要 %d 字节，当前输入 %d 字节' % (
+                    BLE_PARAM_SPEC[index][0], expect, len(params)),
+                parent=self.win)
+            return
+        frame = build_89_set_frame(view.partno, index, params)
+        if view.send_bytes(frame):
+            self.sys_q.put(('sys', '设置BLE参数 -> %s [%s] %s = %s' % (
+                view.addr, view.partno, label, params.hex().upper())))
+
+    def close(self):
+        self._closed = True
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1532,80 +1661,28 @@ class App:
             hold_scroll_cb=lambda: self.hold_scroll)
         self.net_tabs.pack(fill='both', expand=True, padx=6, pady=(0, 6))
 
-        # 参数操作栏（底部）
+        # 底部：BLE 参数入口（点击弹出独立窗口「校准蓝牙参数设置」）
         quick_bar = ttk.Frame(self.root)
         quick_bar.pack(fill='x', padx=6, pady=(2, 6))
-        ttk.Button(quick_bar, text='读取BLE 参数', width=14,
-                   command=self._quick_send).pack(side='left')
-        ttk.Label(quick_bar, text='参数:').pack(side='left', padx=(8, 2))
-        self.set_param_var = tk.StringVar()
-        self.set_param_combo = ttk.Combobox(
-            quick_bar, textvariable=self.set_param_var, state='readonly', width=20)
-        self.set_param_combo['values'] = [
-            '0x%02X %s' % (idx, name) for idx, (name, _) in BLE_PARAM_SPEC.items()]
-        self.set_param_combo.current(3)   # 默认 0x12 iBeacon发送周期
-        self.set_param_combo.pack(side='left', padx=(2, 6))
-        ttk.Label(quick_bar, text='值(HEX):').pack(side='left')
-        self.set_value_entry = ttk.Entry(quick_bar, width=26)
-        self.set_value_entry.pack(side='left', padx=(2, 2))
-        self.set_value_entry.bind('<Return>', lambda e: self._set_param())
-        ttk.Button(quick_bar, text='设置参数', width=10,
-                   command=self._set_param).pack(side='left', padx=(6, 2))
+        ttk.Button(quick_bar, text='BLE 参数', width=12,
+                   command=self._open_ble_params).pack(side='left')
+        self.ble_win = None   # 参数窗口单实例
 
     def _open_ip_scanner(self):
         """弹出独立 IP 扫描窗口（多个实例各自独立，互不干扰）"""
         IPScannerWindow(self.root)
 
-    def _set_param(self):
-        """按当前选中页签设备的 PART_NO 构造 0x89 帧，发送选中的参数值"""
-        view = self.net_tabs.current_view()
-        if view is None:
-            messagebox.showwarning('提示', '当前没有已连接的设备页签', parent=self.root)
-            return
-        partno = view.partno
-        if not partno:
-            messagebox.showwarning('提示', '当前设备尚未识别 PART_NO，无法设置参数',
-                                   parent=self.root)
-            return
-        label = self.set_param_var.get()
-        try:
-            index = int(label.split()[0], 16)
-        except (ValueError, IndexError):
-            messagebox.showwarning('提示', '请先选择要设置的参数', parent=self.root)
-            return
-        raw = self.set_value_entry.get().strip()
-        try:
-            params = bytes.fromhex(raw)
-        except ValueError as e:
-            messagebox.showerror('输入错误', 'HEX 格式错误: %s' % e, parent=self.root)
-            return
-        expect = BLE_PARAM_SPEC[index][1]
-        if len(params) != expect:
-            messagebox.showwarning(
-                '输入错误',
-                '%s 需要 %d 字节，当前输入 %d 字节' % (
-                    BLE_PARAM_SPEC[index][0], expect, len(params)),
-                parent=self.root)
-            return
-        frame = build_89_set_frame(partno, index, params)
-        if view.send_bytes(frame):
-            self.q.put(('sys', '设置BLE参数 -> %s [%s] %s = %s' % (
-                view.addr, partno, label, params.hex().upper())))
-
-    def _quick_send(self):
-        """按当前选中页签设备的 PART_NO 生成 0x88 查询帧并发送"""
-        view = self.net_tabs.current_view()
-        if view is None:
-            messagebox.showwarning('提示', '当前没有已连接的设备页签', parent=self.root)
-            return
-        partno = view.partno
-        frame = build_88_query_frame(partno)
-        if frame is None:
-            messagebox.showwarning('提示', '当前设备尚未识别 PART_NO，无法构造读取帧',
-                                   parent=self.root)
-            return
-        if view.send_bytes(frame):
-            self.q.put(('sys', '读取BLE 参数 -> %s [%s]' % (view.addr, partno)))
+    def _open_ble_params(self):
+        """打开独立参数窗口（单实例复用），内容跟随当前选中标签页。"""
+        if self.ble_win is not None and not self.ble_win._closed:
+            try:
+                self.ble_win.win.lift()
+                self.ble_win.win.focus_force()
+                self.ble_win._sync(force=True)
+                return
+            except tk.TclError:
+                pass
+        self.ble_win = BleParamWindow(self.root, self.net_tabs, self.q)
 
     def _on_hb_toggle(self):
         self.hb_enabled = bool(self.hb_var.get())
