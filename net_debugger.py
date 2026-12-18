@@ -37,6 +37,14 @@ def _res_path(name):
     return os.path.join(base, name)
 
 
+def _set_window_icon(win):
+    """给 Toplevel 设置程序图标（与主窗口一致）；失败则忽略"""
+    try:
+        win.iconbitmap(_res_path('app.ico'))
+    except (tk.TclError, OSError):
+        pass
+
+
 # ==================== 配置 ====================
 VERSION = '1.0.0'
 
@@ -1075,7 +1083,6 @@ class NetTabs(ttk.Frame):
         self.freeze_display = False
         self.tab_buttons = {}    # dev_key -> tk.Label（可点击标签）
         self.selected_key = None
-        self._tab_rows = []      # 换行用的行 Frame
         self._last_tab_width = 0
 
         # 顶部：可换行标签栏
@@ -1106,26 +1113,28 @@ class NetTabs(ttk.Frame):
         if not force and width == self._last_tab_width:
             return
         self._last_tab_width = width
-        for row in self._tab_rows:
-            row.destroy()
-        self._tab_rows = []
         if not self.tab_buttons:
             return
+        # 先把所有标签撤销布局，再用 grid 按宽度重新排到多行。
+        # 标签的 master 就是 tabarea（不是中间 Frame），避免 pack(in_=row) 的间接父问题。
+        for btn in self.tab_buttons.values():
+            btn.grid_forget()
         avail = max(60, width - 10)
-        row = None
+        row = 0
+        col = 0
         used = 0
         for key, view in self.views.items():
             btn = self.tab_buttons.get(key)
             if btn is None:
                 continue
             bw = btn.winfo_reqwidth() + 6
-            if row is None or (used + bw > avail and used > 0):
-                row = tk.Frame(self.tabarea)
-                row.pack(fill='x', anchor='w')
-                self._tab_rows.append(row)
+            if col > 0 and used + bw > avail:
+                row += 1
+                col = 0
                 used = 0
-            btn.pack(in_=row, side='left', padx=3, pady=1)
+            btn.grid(row=row, column=col, sticky='w', padx=3, pady=1)
             used += bw
+            col += 1
 
     def _select_tab(self, key):
         """切换当前显示的设备页，并高亮对应标签。"""
@@ -1243,7 +1252,8 @@ class NetTabs(ttk.Frame):
         if tabs_changed or self.selected_key != prev_sel:
             if self.selected_key is not None:
                 self._select_tab(self.selected_key)
-            self._relayout_tabs(force=True)
+        # 每次都重排：首帧连接时 tabarea 可能刚获得宽度，必须保证标签落位
+        self._relayout_tabs(force=True)
 
     def queue_data(self, name, direction, data):
         addr = self.name_to_addr.get(name)
@@ -1281,6 +1291,7 @@ class IPScannerWindow:
         self.win = tk.Toplevel(parent)
         self.win.title('局域网 IP 扫描')
         self.win.geometry('820x480')
+        _set_window_icon(self.win)
         self.win.transient(parent)
         self.q = queue.Queue()
         self.stop_evt = threading.Event()
@@ -1457,7 +1468,12 @@ class BleParamWindow:
         self.sys_q = sys_q
         self.win = tk.Toplevel(parent)
         self.win.title('校准蓝牙参数设置')
-        self.win.geometry('720x520')
+        # 相对主窗口居中，避免落在 (0,0) 左上角被主窗遮挡导致按钮看不见
+        px, py = parent.winfo_x(), parent.winfo_y()
+        pw, ph = parent.winfo_width(), parent.winfo_height()
+        self.win.geometry('900x560+%d+%d' % (px + max(0, (pw - 900) // 2),
+                                             py + max(0, (ph - 560) // 2)))
+        _set_window_icon(self.win)
         self.win.transient(parent)
         self._cur_view = None       # 当前显示的设备页（跟随标签切换）
         self._shown_sig = None      # 避免无变化时反复重绘
@@ -1470,17 +1486,29 @@ class BleParamWindow:
         ttk.Label(top, textvariable=self.dev_var, foreground='#0057b8',
                   font=('Consolas', 10)).pack(side='left', padx=(4, 0))
 
-        # 参数表
+        # 参数表（长内容如 0x13 UUID 由下方详情框完整换行显示）
         pf = ttk.Frame(self.win)
         pf.pack(fill='both', expand=True, padx=8, pady=4)
         ttk.Label(pf, text='BLE 参数（点击「读取BLE参数」获取全部参数）:').pack(anchor='w')
         cols = ('idx', 'name', 'raw', 'desc')
-        self.tree = ttk.Treeview(pf, columns=cols, show='headings', height=14)
-        for key, title, width in (('idx', 'Index', 70), ('name', '参数', 180),
-                                  ('raw', '原始值', 260), ('desc', '解析结果', 200)):
+        self.tree = ttk.Treeview(pf, columns=cols, show='headings', height=9)
+        for key, title, width in (('idx', 'Index', 70), ('name', '参数', 200),
+                                  ('raw', '原始值', 300), ('desc', '解析结果', 300)):
             self.tree.heading(key, text=title)
-            self.tree.column(key, width=width, anchor='w')
+            self.tree.column(key, width=width, anchor='w', stretch=False)
         self.tree.pack(fill='both', expand=True)
+        self.tree.bind('<<TreeviewSelect>>', self._on_tree_select)
+
+        # 详情框：选中行的完整原始值/解析结果，自动换行不截断
+        df = ttk.Frame(self.win)
+        df.pack(fill='x', padx=8, pady=(2, 2))
+        ttk.Label(df, text='详情（自动换行）:').pack(anchor='w')
+        self.detail = scrolledtext.ScrolledText(
+            df, wrap='word', height=4,
+            font=('Consolas', 9) if sys.platform == 'win32' else ('Courier New', 9),
+            background='#fafafa', foreground='#1e1e1e')
+        self.detail.pack(fill='x')
+        self.detail.configure(state='disabled')
 
         # 读取 / 设置 操作栏
         bar = ttk.Frame(self.win)
@@ -1528,6 +1556,30 @@ class BleParamWindow:
             if view is not None:
                 for row in view.params:
                     self.tree.insert('', 'end', values=row)
+                # 重绘后默认选中首行，保证详情框有内容（含 0x13 长 UUID）
+                first = self.tree.get_children()
+                if first:
+                    self.tree.selection_set(first[0])
+            self._show_detail()
+
+    def _on_tree_select(self, event=None):
+        self._show_detail()
+
+    def _show_detail(self):
+        """把选中行的原始值/解析结果完整写入详情框，自动换行不截断。"""
+        sel = self.tree.selection()
+        self.detail.configure(state='normal')
+        self.detail.delete('1.0', 'end')
+        if sel:
+            row = self.tree.item(sel[0], 'values')
+            if len(row) >= 4:
+                # 原始值按 2 字节一组分行，避免超长 hex 挤成一行
+                raw = str(row[2])
+                chunks = [raw[i:i + 12] for i in range(0, len(raw), 12)] or ['']
+                text = ('参数: %s  %s\n原始值: %s\n解析结果: %s' % (
+                    row[0], row[1], '\n        '.join(chunks), row[3]))
+                self.detail.insert('end', text)
+        self.detail.configure(state='disabled')
 
     def _poll(self):
         if self._closed:
