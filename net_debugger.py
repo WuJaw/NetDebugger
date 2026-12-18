@@ -924,26 +924,24 @@ class TCPServer:
         self.ui_q.put(('sys', msg))
 
 
-# ==================== 网络页（下拉选设备）====================
-class NetView(ttk.Frame):
-    """单一网络页：下拉选择已连设备，显示区+发送都针对选中设备；每台设备独立缓存。"""
+# ==================== 单设备页 + 设备标签页管理 ====================
+class DeviceView(ttk.Frame):
+    """单个设备页：显示区 + BLE 参数表 + 发送区（无下拉框）。
+    一台设备（同一 dev_key）一个实例，重连换端口时复用、更新 addr/slot。"""
 
-    def __init__(self, parent, send_cb, list_clients_cb, hold_scroll_cb=None):
+    def __init__(self, parent, dev_key, send_cb, hold_scroll_cb=None):
         super().__init__(parent)
+        self.dev_key = dev_key
+        self.addr = None        # 当前绑定的 'IP:PORT'
+        self.slot = None        # 当前绑定的槽位
+        self.partno = None      # 已识别的 PART_NO
+        self.addrs = set()      # 该设备出现过的所有 addr（用于重连复用判定）
         self.send_cb = send_cb
-        self.list_clients_cb = list_clients_cb
-        self.hold_scroll_cb = hold_scroll_cb or (lambda: False)  # 勾选后不自动滚到底
+        self.hold_scroll_cb = hold_scroll_cb or (lambda: False)
         self.hex_mode = tk.StringVar(value='HEX')
-        self.target_var = tk.StringVar()
-        self.histories = {}      # addr -> [显示行]
-        self.pending = {}        # addr -> [未刷入 Text 的新行]
-        self.params_by_addr = {} # addr -> BLE 参数解析结果[(index,name,raw,desc)]
-        self.name_to_addr = {}   # 'NET01' -> 'IP:PORT'
-        self.addr_to_slot = {}   # 'IP:PORT' -> slot
-        self.addr_to_partno = {} # 'IP:PORT' -> PART_NO（供快捷发送构造帧）
-        self.label_to_addr = {}  # 下拉框显示文本 -> 'IP:PORT'
-        self.cur_addr = None
-        self.freeze_display = False  # 停止服务时冻结显示，保留最后一屏
+        self.hist = []          # 显示行
+        self.pending = []       # 未刷入 Text 的新行
+        self.params = []        # BLE 参数解析结果
 
         # --- 显示区 ---
         mid = ttk.Frame(self)
@@ -955,7 +953,7 @@ class NetView(ttk.Frame):
         self.display.pack(fill='both', expand=True)
         self.display.configure(state='disabled')
 
-        # --- BLE 参数解析面板（显示区下方）---
+        # --- BLE 参数解析面板 ---
         pf = ttk.Frame(mid)
         pf.pack(fill='x', pady=(4, 0))
         ttk.Label(pf, text='BLE 参数（0xFF 全部参数回复）:').pack(anchor='w')
@@ -967,14 +965,9 @@ class NetView(ttk.Frame):
             self.param_tree.column(key, width=width, anchor='w')
         self.param_tree.pack(fill='x')
 
-        # --- 发送区（含设备下拉）---
+        # --- 发送区（无目标设备下拉）---
         bot = ttk.Frame(self)
         bot.pack(fill='x', padx=4, pady=(2, 4))
-        ttk.Label(bot, text='目标设备:').pack(side='left')
-        self.device_combo = ttk.Combobox(bot, textvariable=self.target_var,
-                                         state='readonly', width=30)
-        self.device_combo.pack(side='left', padx=(2, 6))
-        self.device_combo.bind('<<ComboboxSelected>>', self._on_target_changed)
         ttk.Label(bot, text='显示:').pack(side='left')
         ttk.Combobox(bot, textvariable=self.hex_mode, values=['HEX', 'ASCII'],
                      state='readonly', width=7).pack(side='left', padx=(2, 8))
@@ -984,142 +977,36 @@ class NetView(ttk.Frame):
         ttk.Button(bot, text='发送', command=self._on_send, width=7).pack(side='left', padx=(4, 2))
         ttk.Button(bot, text='清屏', command=self._clear, width=6).pack(side='left', padx=2)
 
-    def freeze(self):
-        """停止服务：冻结显示，保留最后一屏内容和所有缓存"""
-        self.freeze_display = True
+    def title(self):
+        """页签标题：PART_NO（未识别显示 ----）+ 当前端口"""
+        return '%s / %s' % (self.partno or '----', self.addr or '-')
 
-    def unfreeze(self):
-        """启动服务：解冻，恢复正常同步"""
-        self.freeze_display = False
+    def bind_client(self, addr, slot, partno):
+        """重连换端口时更新绑定，历史与参数保留。"""
+        self.addr = addr
+        self.slot = slot
+        if partno:
+            self.partno = partno
+        if addr:
+            self.addrs.add(addr)
 
-    def sync_clients(self):
-        """
-        同步已连设备：同一 PART_NO 只保留最新端口（连接序号最大），
-        掉线端口的缓存清掉，避免重连时堆积；显示 PART_NO / IP:PORT。
-        停止服务期间冻结：不清缓存、不清显示、不动下拉框。
-        """
-        if self.freeze_display:
-            return
-        clients = self.list_clients_cb()      # [(slot, addr, partno, seq)]
-        prev_partno = self.addr_to_partno.get(self.cur_addr)
-
-        # 按设备分组，同一 PART_NO 只留最新连接
-        by_dev = {}
-        for slot, addr, partno, seq in clients:
-            key = partno or ('ADDR:' + addr)   # 未识别时用 addr 临时区分
-            if key not in by_dev or seq > by_dev[key][3]:
-                by_dev[key] = (slot, addr, partno, seq)
-        shown = sorted(by_dev.values(), key=lambda x: x[0])
-        shown_addrs = set(x[1] for x in shown)
-        all_addrs = set(x[1] for x in clients)
-
-        # 路由映射覆盖所有在线槽位（被去重淘汰的连接仍要能收到数据）
-        self.name_to_addr = {}
-        self.addr_to_slot = {}
-        self.addr_to_partno = {}
-        for slot, addr, partno, seq in clients:
-            self.name_to_addr['NET%02d' % (slot + 1)] = addr
-            self.addr_to_slot[addr] = slot
-            self.addr_to_partno[addr] = partno
-
-        # 清理真正掉线端口的缓存，防止反复重连堆积。
-        # 注意：当前无任何在线设备（停止服务）时不清，保留最后一屏显示。
-        if all_addrs:
-            for store in (self.histories, self.pending, self.params_by_addr):
-                for k in list(store):
-                    if k not in all_addrs:
-                        store.pop(k, None)
-
-        # 下拉框只列每台设备的最新端口
-        self.label_to_addr = {}
-        label_of_addr = {}
-        labels, addrs = [], []
-        for slot, addr, partno, seq in shown:
-            label = '%s / %s' % (partno or '----', addr)
-            self.label_to_addr[label] = addr
-            label_of_addr[addr] = label
-            labels.append(label)
-            addrs.append(addr)
-        self.device_combo['values'] = labels
-
-        if not addrs:
-            # 无在线设备时保留最后一屏（停止服务 / 重启后等待设备接入）。
-            # 显示区内容不主动清空，等真正有新设备接入时再切换。
-            self.cur_addr = None
-            self.target_var.set('')
-            return
-
-        if self.cur_addr not in shown_addrs:
-            # 选中的端口被淘汰/掉线：优先切到同一设备的最新端口，否则第一台
-            target = None
-            if prev_partno:
-                target = next((a for _, a, p, _ in shown if p == prev_partno), None)
-            self.cur_addr = target or addrs[0]
-            self.target_var.set(label_of_addr[self.cur_addr])
-            self._redraw_display()
-            self._redraw_params()
-        else:
-            # 标签变化（PART_NO 采集完成）只刷新文本，不重绘历史
-            cur_label = label_of_addr.get(self.cur_addr)
-            if cur_label and self.target_var.get() != cur_label:
-                self.target_var.set(cur_label)
-
-    def _on_target_changed(self, event=None):
-        addr = self.label_to_addr.get(self.target_var.get())
-        if not addr or addr == self.cur_addr:
-            return
-        self.cur_addr = addr
-        self._redraw_display()
-        self._redraw_params()
-
-    def set_params(self, addr, rows):
-        """保存某设备的 BLE 参数解析结果；若是当前设备则立即刷新面板"""
-        self.params_by_addr[addr] = rows
-        if addr == self.cur_addr:
-            self._redraw_params()
-
-    def _redraw_params(self):
-        for item in self.param_tree.get_children():
-            self.param_tree.delete(item)
-        for row in self.params_by_addr.get(self.cur_addr) or []:
-            self.param_tree.insert('', 'end', values=row)
-
-    def _redraw_display(self):
-        self.display.configure(state='normal')
-        self.display.delete('1.0', 'end')
-        lines = self.histories.get(self.cur_addr, []) if self.cur_addr else []
-        if lines:
-            self.display.insert('end', '\n'.join(lines) + '\n')
-        self.display.configure(state='disabled')
-        if self.cur_addr:
-            self.pending[self.cur_addr] = []
-        if not self.hold_scroll_cb():
-            self.display.see('end')
-
-    def queue_data(self, name, direction, data):
-        addr = self.name_to_addr.get(name)
-        if not addr:
-            return
+    def queue_data(self, direction, data):
         if self.hex_mode.get() == 'HEX':
             s = ' '.join('%02X' % b for b in data)
         else:
             s = data.decode('utf-8', errors='replace').replace('\r', '\\r').replace('\n', '\\n')
         arrow = '<<' if direction == 'RX' else '>>'
         line = '%s %s %s' % (datetime.datetime.now().strftime('%H:%M:%S'), arrow, s)
-        h = self.histories.setdefault(addr, [])
-        h.append(line)
-        if len(h) > MAX_DISPLAY_LINES:
-            del h[:-MAX_DISPLAY_LINES]
-        if addr == self.cur_addr:
-            self.pending.setdefault(addr, []).append(line)
+        self.hist.append(line)
+        if len(self.hist) > MAX_DISPLAY_LINES:
+            del self.hist[:-MAX_DISPLAY_LINES]
+        self.pending.append(line)
 
     def flush_display(self):
-        if not self.cur_addr:
+        if not self.pending:
             return
-        new = self.pending.get(self.cur_addr, [])
-        if not new:
-            return
-        self.pending[self.cur_addr] = []
+        new = self.pending[:]
+        self.pending = []
         self.display.configure(state='normal')
         self.display.insert('end', '\n'.join(new) + '\n')
         lines = int(self.display.index('end-1c').split('.')[0])
@@ -1129,13 +1016,33 @@ class NetView(ttk.Frame):
         if not self.hold_scroll_cb():
             self.display.see('end')
 
+    def redraw(self):
+        """页签首次显示时重放历史 + 参数。"""
+        self.display.configure(state='normal')
+        self.display.delete('1.0', 'end')
+        if self.hist:
+            self.display.insert('end', '\n'.join(self.hist) + '\n')
+        self.display.configure(state='disabled')
+        self.pending = []
+        for item in self.param_tree.get_children():
+            self.param_tree.delete(item)
+        for row in self.params:
+            self.param_tree.insert('', 'end', values=row)
+        if not self.hold_scroll_cb():
+            self.display.see('end')
+
+    def set_params(self, rows):
+        self.params = rows
+        for item in self.param_tree.get_children():
+            self.param_tree.delete(item)
+        for row in rows:
+            self.param_tree.insert('', 'end', values=row)
+
     def send_bytes(self, data):
-        """向当前下拉框选中的设备发送原始字节（快捷按钮复用此路径）"""
-        if self.cur_addr is None:
-            messagebox.showwarning('提示', '没有已连接的设备', parent=self)
+        if self.slot is None:
+            messagebox.showwarning('提示', '该设备当前未连接', parent=self)
             return False
-        slot = self.addr_to_slot.get(self.cur_addr)
-        ok, err = self.send_cb(slot, data)
+        ok, err = self.send_cb(self.slot, data)
         if not ok:
             messagebox.showwarning('发送失败', err, parent=self)
         return ok
@@ -1153,11 +1060,135 @@ class NetView(ttk.Frame):
             self.entry.delete(0, 'end')
 
     def _clear(self):
-        if self.cur_addr:
-            self.histories[self.cur_addr] = []
+        self.hist = []
+        self.pending = []
         self.display.configure(state='normal')
         self.display.delete('1.0', 'end')
         self.display.configure(state='disabled')
+
+
+class NetTabs(ttk.Frame):
+    """设备标签页管理：连接自动建页签、掉线自动删除、重连复用；按 addr 路由数据。"""
+
+    def __init__(self, parent, send_cb, list_clients_cb, hold_scroll_cb=None):
+        super().__init__(parent)
+        self.send_cb = send_cb
+        self.list_clients_cb = list_clients_cb
+        self.hold_scroll_cb = hold_scroll_cb or (lambda: False)
+        self.views = {}          # dev_key -> DeviceView
+        self.name_to_addr = {}   # 'NETxx' -> 'IP:PORT'
+        self.addr_to_slot = {}   # 'IP:PORT' -> slot
+        self.addr_to_partno = {} # 'IP:PORT' -> PART_NO 或 None
+        self.addr_to_view = {}   # 'IP:PORT' -> DeviceView（含被去重淘汰的连接）
+        self.freeze_display = False
+
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill='both', expand=True, padx=6, pady=(0, 6))
+
+    def freeze(self):
+        """停止服务：冻结标签页，保留最后一屏和所有缓存"""
+        self.freeze_display = True
+
+    def unfreeze(self):
+        self.freeze_display = False
+
+    def _find_reusable(self, key, addr, partno, addrs):
+        """找可复用的页签：同 dev_key / 同 PART_NO / addr 有交集（重连换端口）。"""
+        v = self.views.get(key)
+        if v:
+            return key, v
+        if partno:
+            for k, view in self.views.items():
+                if view.partno == partno:
+                    return k, view
+        for k, view in self.views.items():
+            if view.addrs & addrs:
+                return k, view
+        return None, None
+
+    def sync_clients(self):
+        """按当前在线连接同步页签：新设备建页签、掉线删页签、重连复用。"""
+        if self.freeze_display:
+            return
+        clients = self.list_clients_cb()   # [(slot, addr, partno, seq)]
+        # 路由映射覆盖所有在线连接（被去重淘汰的连接也要能收到数据）
+        self.name_to_addr = {}
+        self.addr_to_slot = {}
+        self.addr_to_partno = {}
+        for slot, addr, partno, seq in clients:
+            self.name_to_addr['NET%02d' % (slot + 1)] = addr
+            self.addr_to_slot[addr] = slot
+            self.addr_to_partno[addr] = partno
+
+        # 按设备分组：同一 PART_NO 只留最新端口（seq 最大）
+        by_dev = {}
+        for slot, addr, partno, seq in clients:
+            key = partno or ('ADDR:' + addr)
+            if key not in by_dev or seq > by_dev[key][3]:
+                by_dev[key] = (slot, addr, partno, seq)
+
+        self.addr_to_view = {}
+        for key, (slot, addr, partno, seq) in by_dev.items():
+            # 该设备（同 key）在当前所有连接里出现的 addr
+            addrs = set()
+            for s2, a2, p2, _ in clients:
+                if (p2 or ('ADDR:' + a2)) == key:
+                    addrs.add(a2)
+            old_key, view = self._find_reusable(key, addr, partno, addrs)
+            if view is None:
+                view = DeviceView(self.nb, key, self.send_cb, self.hold_scroll_cb)
+                self.views[key] = view
+                self.nb.add(view, text=view.title())
+            elif old_key != key:
+                # PART_NO 从识别前迁移到识别后：换字典 key，页签对象复用
+                self.views.pop(old_key, None)
+                self.views[key] = view
+                view.dev_key = key
+            view.bind_client(addr, slot, partno)
+            self.nb.tab(view, text=view.title())
+            # 被去重淘汰的连接也路由到本页签
+            for s2, a2, p2, _ in clients:
+                if (p2 or ('ADDR:' + a2)) == key:
+                    self.addr_to_view[a2] = view
+
+        # 掉线设备：该 dev_key 已无在线连接 → 删除页签
+        for key in list(self.views):
+            if key not in by_dev:
+                view = self.views.pop(key)
+                try:
+                    self.nb.forget(view)
+                except tk.TclError:
+                    pass
+                view.destroy()
+
+    def queue_data(self, name, direction, data):
+        addr = self.name_to_addr.get(name)
+        view = self.addr_to_view.get(addr)
+        if view:
+            view.queue_data(direction, data)
+
+    def set_params(self, name, rows):
+        addr = self.name_to_addr.get(name)
+        view = self.addr_to_view.get(addr)
+        if view:
+            view.set_params(rows)
+
+    def flush_display(self):
+        for view in self.views.values():
+            view.flush_display()
+
+    def current_view(self):
+        """当前选中页签对应的 DeviceView；无页签返回 None。"""
+        sel = self.nb.select()
+        if not sel:
+            return None
+        for view in self.views.values():
+            if str(view) == sel:
+                return view
+        return None
+
+    def has_devices(self):
+        return bool(self.views)
 
 
 # ==================== 主窗口 ====================
@@ -1398,13 +1429,13 @@ class App:
         self.ip_label.pack(side='left')
         self._refresh_ips()
 
-        # 网络页
-        self.net_view = NetView(
+        # 设备标签页：连接自动建页签、掉线自动删除
+        self.net_tabs = NetTabs(
             self.root,
             send_cb=lambda slot, data: self.tcp.send(slot, data),
             list_clients_cb=self.tcp.list_clients,
             hold_scroll_cb=lambda: self.hold_scroll)
-        self.net_view.pack(fill='both', expand=True, padx=6, pady=(0, 6))
+        self.net_tabs.pack(fill='both', expand=True, padx=6, pady=(0, 6))
 
         # 参数操作栏（底部）
         quick_bar = ttk.Frame(self.root)
@@ -1431,8 +1462,12 @@ class App:
         IPScannerWindow(self.root)
 
     def _set_param(self):
-        """按当前设备 PART_NO 构造 0x89 帧，发送选中的参数值"""
-        partno = self.net_view.addr_to_partno.get(self.net_view.cur_addr)
+        """按当前选中页签设备的 PART_NO 构造 0x89 帧，发送选中的参数值"""
+        view = self.net_tabs.current_view()
+        if view is None:
+            messagebox.showwarning('提示', '当前没有已连接的设备页签', parent=self.root)
+            return
+        partno = view.partno
         if not partno:
             messagebox.showwarning('提示', '当前设备尚未识别 PART_NO，无法设置参数',
                                    parent=self.root)
@@ -1458,21 +1493,24 @@ class App:
                 parent=self.root)
             return
         frame = build_89_set_frame(partno, index, params)
-        if self.net_view.send_bytes(frame):
+        if view.send_bytes(frame):
             self.q.put(('sys', '设置BLE参数 -> %s [%s] %s = %s' % (
-                self.net_view.cur_addr, partno, label, params.hex().upper())))
+                view.addr, partno, label, params.hex().upper())))
 
     def _quick_send(self):
-        """按当前选中设备的 PART_NO 生成 0x88 查询帧并发送"""
-        partno = self.net_view.addr_to_partno.get(self.net_view.cur_addr)
+        """按当前选中页签设备的 PART_NO 生成 0x88 查询帧并发送"""
+        view = self.net_tabs.current_view()
+        if view is None:
+            messagebox.showwarning('提示', '当前没有已连接的设备页签', parent=self.root)
+            return
+        partno = view.partno
         frame = build_88_query_frame(partno)
         if frame is None:
             messagebox.showwarning('提示', '当前设备尚未识别 PART_NO，无法构造读取帧',
                                    parent=self.root)
             return
-        if self.net_view.send_bytes(frame):
-            self.q.put(('sys', '读取BLE 参数 -> %s [%s]' % (
-                self.net_view.cur_addr, partno)))
+        if view.send_bytes(frame):
+            self.q.put(('sys', '读取BLE 参数 -> %s [%s]' % (view.addr, partno)))
 
     def _on_hb_toggle(self):
         self.hb_enabled = bool(self.hb_var.get())
@@ -1492,7 +1530,7 @@ class App:
 
     def _toggle_tcp(self):
         if self.tcp.running:
-            self.net_view.freeze()   # 停止服务前冻结显示，保留最后一屏
+            self.net_tabs.freeze()   # 停止服务前冻结标签页，保留最后一屏
             self.tcp.stop()
             self.tcp_btn.configure(text='启动服务')
         else:
@@ -1505,7 +1543,7 @@ class App:
             self.tcp.host = self.bind_var.get().split('（')[0]
             ok, err = self.tcp.start()
             if ok:
-                self.net_view.unfreeze()   # 重新启动，恢复正常同步
+                self.net_tabs.unfreeze()   # 重新启动，恢复正常同步
                 self.tcp_btn.configure(text='停止服务')
             else:
                 messagebox.showerror('错误', err, parent=self.root)
@@ -1545,18 +1583,16 @@ class App:
             kind = msg[0]
             if kind == 'data':
                 _, name, direction, data = msg
-                self.net_view.queue_data(name, direction, data)
+                self.net_tabs.queue_data(name, direction, data)
             elif kind == 'status':
                 pass   # 只打标记，循环结束后统一同步一次，避免重连风暴时反复重绘
             elif kind == 'params':
                 _, name, rows = msg
-                addr = self.net_view.name_to_addr.get(name)
-                if addr:
-                    self.net_view.set_params(addr, rows)
+                self.net_tabs.set_params(name, rows)
             elif kind == 'sys':
                 self._write_sys(msg[1])
-        self.net_view.sync_clients()
-        self.net_view.flush_display()
+        self.net_tabs.sync_clients()
+        self.net_tabs.flush_display()
         self.root.after(UI_POLL_MS, self._poll)
 
     def _on_close(self):
