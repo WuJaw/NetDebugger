@@ -60,11 +60,11 @@ QUICK_SEND_FRAME  = bytes.fromhex('3E 0D 88 91 40 12 40 91 40 12 40 FF B5 88 3F'
 
 
 # ==================== 心跳 F0 回复 ====================
-# 协议来源: 参考 python/Python脚本/analyze_1205_heartbeat.py + crc16_reply_tool.py
-#   心跳请求: 3E 19 A1 [ID4] ... 3F  (27字节, 约15秒一条, ID在偏移3~6)
-#   F0 回复 : 3E 0C F0 [ID4] 00 00 00 00 [CRC2] 3F  (14字节)
-#   CRC     : CRC-16/CCITT poly=0x1021 init=0 refin/refout=True xorout=0
-#             计算范围 = 0C 起至数据末尾(10字节), 大端输出
+# 协议 V3.0.16 基站心跳数据(B2D) / 回复(D2B):
+#   基站心跳: 3E 10 E0 [BS4] [src4] [Version4] [CRC2] 3F  (18字节, 约15秒一条)
+#   老式心跳: 3E 19 A1 [ID4] ... 3F  (27字节, 旧 Locator)
+#   F0 回复 : 3E 0C F0 [BS4] [src4] [CRC2] 3F  (14字节)
+#             两处 ID 均填基站 Part No；CRC 范围 = 0C 起至 src4 末尾(10字节)
 
 def _crc16_ccitt(data):
     """CRC-16/CCITT: 双反射, 0x1021, init=0, xorout=0"""
@@ -78,12 +78,20 @@ def _crc16_ccitt(data):
 
 
 def build_hb_reply(id_bytes):
-    """由心跳帧的4字节基站ID生成 F0 回复帧(bytes)"""
+    """由心跳帧的4字节基站ID生成 F0 回复帧(bytes)。
+    协议 V3.0.16: 3E 0C F0 [BS4] [src4] [CRC2] 3F，两处 ID 均为基站 Part No。"""
     idb = bytes(id_bytes)
-    body = bytes([0x0C, 0xF0]) + idb + bytes([0x00, 0x00, 0x00, 0x00])
+    body = bytes([0x0C, 0xF0]) + idb + idb
     c = _crc16_ccitt(body)
-    return bytes([0x3E, 0x0C, 0xF0]) + idb + bytes([0x00, 0x00, 0x00, 0x00,
-                                                    c >> 8, c & 0xFF, 0x3F])
+    return bytes([0x3E]) + body + bytes([c >> 8, c & 0xFF, 0x3F])
+
+
+def is_ble_param_supported(part_no):
+    """只有 91 系列 Locator（9140/9150）支持 BLE 参数读写。
+    75 系列（物联网基站/单元）按 V3.0.16 协议没有 0x88/0x89 命令，禁止发帧。"""
+    if not part_no:
+        return False
+    return str(part_no).replace(' ', '').upper().startswith('91')
 
 
 def build_88_query_frame(part_no):
@@ -168,33 +176,49 @@ def parse_ble_params(data):
     """
     从一包数据里解析 0xFF 全部参数回复，返回 [(index, name, raw, desc), ...]；
     不是参数回复帧则返回 None。
+    兼容 9140（A1 帧，0xFF 在偏移19）与 9150（08 帧，0xFF 在偏移11）：
+    不依赖帧类型和固定偏移，直接搜 0xFF 后跟 0x02（首个参数=归属基站PartNo）作锚点。
     """
     st = data.find(0x3E)
     while st >= 0:
-        en = data.find(0x3F, st + 1)
+        # 帧尾：优先用长度字节（偏移1）定位，避免长度字节恰好等于 0x3F 被误判
+        if st + 1 < len(data):
+            en = st + 1 + data[st + 1]
+            if en >= len(data) or data[en] != 0x3F:
+                en = -1
+        else:
+            en = -1
+        if en < 0:
+            en = data.find(0x3F, st + 2)
         if en < 0:
             break
         fr = data[st:en + 1]
-        if len(fr) >= 25 and fr[2] == 0xA1 and fr[19] == 0xFF:
-            # 0xFF = 全部参数，固定位于帧内偏移19；其余帧继续找下一帧
-            pos = 19
-            rows = []
-            i = pos + 1
-            while i + 1 < len(fr) - 3:      # 末尾留 CRC2 + 3F
-                idx = fr[i]
-                if idx == 0x00:             # 结束标志
+        if len(fr) >= 25 and fr[2] in (0xA1, 0x08):
+            # 找参数区起始：0xFF 后紧跟 0x02（归属基站PartNo）
+            pos = -1
+            for j in range(3, len(fr) - 3):
+                if fr[j] == 0xFF and fr[j + 1] == 0x02:
+                    pos = j
                     break
-                if idx not in BLE_PARAM_SPEC:
-                    break
-                name, ln = BLE_PARAM_SPEC[idx]
-                if i + 1 + ln > len(fr) - 3:
-                    break
-                val = fr[i + 1:i + 1 + ln]
-                rows.append(('0x%02X' % idx, name,
-                             ' '.join('%02X' % x for x in val),
-                             _describe_ble_param(idx, val)))
-                i += 1 + ln
-            return rows or None
+            if pos >= 0:
+                rows = []
+                i = pos + 1
+                while i + 1 < len(fr) - 3:      # 末尾留 CRC2 + 3F
+                    idx = fr[i]
+                    if idx == 0x00:             # 结束标志
+                        break
+                    if idx not in BLE_PARAM_SPEC:
+                        break
+                    name, ln = BLE_PARAM_SPEC[idx]
+                    if i + 1 + ln > len(fr) - 3:
+                        break
+                    val = fr[i + 1:i + 1 + ln]
+                    rows.append(('0x%02X' % idx, name,
+                                 ' '.join('%02X' % x for x in val),
+                                 _describe_ble_param(idx, val)))
+                    i += 1 + ln
+                if rows:
+                    return rows
         st = data.find(0x3E, st + 1)
     return None
 
@@ -284,15 +308,25 @@ def _set_clipboard_image(img):
 
 
 def extract_part_no(data):
-    """从一包数据里提取基站 PART_NO：A1 帧偏移3~6的4字节，返回大写HEX或None"""
+    """从一包数据里提取基站 PART_NO：偏移3~6的4字节，返回大写HEX或None。
+    与帧类型无关：9140/9150 及新设备的 27/E0/31/24/25 等帧均在同一位置携带。
+    帧尾用长度字节（偏移1）定位，避免长度字节恰好等于 0x3F 时被误判为结束符。"""
     st = data.find(0x3E)
     while st >= 0:
-        en = data.find(0x3F, st + 1)
+        if st + 1 < len(data):
+            en = st + 1 + data[st + 1]      # 长度字节 = 帧长 - 2，en 指向帧尾 0x3F
+            if en >= len(data) or data[en] != 0x3F:
+                en = -1                      # 长度不可信，退回搜索
+        else:
+            en = -1
+        if en < 0:
+            en = data.find(0x3F, st + 2)     # 从偏移2找，跳过长度字节
         if en < 0:
             break
         fr = data[st:en + 1]
-        # 数据帧 len字节=0x21/0x2B/0x35，心跳=0x19；共同点 fr[2]==0xA1
-        if len(fr) >= 7 and fr[2] == 0xA1:
+        # PART_NO 固定在偏移3~6，所有帧类型都带（A1/60/27/E0/31/24/25...），
+        # 不按帧类型白名单过滤，否则新帧类型设备会一直识别不出来。
+        if len(fr) >= 7:
             return fr[3:7].hex().upper()
         st = data.find(0x3E, st + 1)
     return None
@@ -300,7 +334,11 @@ def extract_part_no(data):
 
 def extract_hb_ids(data, pending):
     """
-    从 TCP 字节流中提取心跳帧ID，处理粘包/半包。
+    从 TCP 字节流中提取心跳帧的基站 ID，处理粘包/半包。
+    支持两类心跳：
+      - E0 基站心跳 (V3.0.16): 3E 10 E0 [BS4] ... 3F，18字节
+      - A1 老式心跳:            3E 19 A1 [ID4] ... 3F，27字节
+    ID 均在偏移 3~6。帧尾用长度字节(偏移1)定位，避免帧内数据出现 0x3F 被误当结束符。
     pending: bytearray 跨 recv 残留；返回 (ids列表, pending)
     """
     pending.extend(data)
@@ -312,15 +350,24 @@ def extract_hb_ids(data, pending):
             break
         if st > 0:
             del pending[:st]
-        en = pending.find(0x3F, 1)
-        if en < 0:
-            if len(pending) > 64:   # 噪声堆积保护
+        if len(pending) < 3:
+            break
+        ln = pending[1]                 # length = SOF 与 EOF 之间的字节数
+        if ln < 2 or ln > 64:           # 非法长度，丢一字节重新找帧头
+            del pending[:1]
+            continue
+        total = ln + 2                  # 整帧 = SOF + length字节数据 + EOF
+        if len(pending) < total:
+            if len(pending) > 128:      # 噪声堆积保护
                 pending.clear()
             break
-        fr = bytes(pending[:en + 1])
-        del pending[:en + 1]
-        if len(fr) == 27 and fr[1] == 0x19 and fr[2] == 0xA1:
-            ids.append(fr[3:7])
+        if pending[total - 1] != 0x3F:  # 帧尾校验失败，丢一字节重新找
+            del pending[:1]
+            continue
+        cmd = pending[2]
+        if (ln == 0x10 and cmd == 0xE0) or (ln == 0x19 and cmd == 0xA1):
+            ids.append(bytes(pending[3:7]))
+        del pending[:total]
     return ids, pending
 
 
@@ -1059,16 +1106,9 @@ class DeviceView(ttk.Frame):
 
 
 class NetTabs(ttk.Frame):
-    """设备标签栏管理：连接自动建标签、掉线自动删除、重连复用。
-    标签按可用宽度自动换行，所有标签完整可见（不出现左右滚动箭头）。"""
-
-    TAB_FONT = (('Consolas', 9) if sys.platform == 'win32' else ('Courier New', 9))
-    TAB_FONT_SEL = (('Consolas', 9, 'bold') if sys.platform == 'win32'
-                    else ('Courier New', 9, 'bold'))
-    TAB_BG = '#f0f0f0'
-    TAB_BG_SEL = '#dceaf7'
-    TAB_FG = '#1e1e1e'
-    TAB_FG_SEL = '#0057b8'
+    """设备标签栏：原生 ttk.Notebook，与串口调试助手页签样式一致。
+    连接自动建页签、掉线自动删除、同 PART_NO 重连复用；页签超出宽度时
+    由 Notebook 自带左右滚动箭头，选中页签完整显示。"""
 
     def __init__(self, parent, send_cb, list_clients_cb, hold_scroll_cb=None):
         super().__init__(parent)
@@ -1081,18 +1121,12 @@ class NetTabs(ttk.Frame):
         self.addr_to_partno = {} # 'IP:PORT' -> PART_NO 或 None
         self.addr_to_view = {}   # 'IP:PORT' -> DeviceView（含被去重淘汰的连接）
         self.freeze_display = False
-        self.tab_buttons = {}    # dev_key -> tk.Label（可点击标签）
         self.selected_key = None
-        self._last_tab_width = 0
 
-        # 顶部：可换行标签栏
-        self.tabarea = ttk.Frame(self)
-        self.tabarea.pack(fill='x', padx=6, pady=(6, 2))
-        self.tabarea.bind('<Configure>', self._on_tabarea_configure)
-
-        # 下方：内容区，同一时刻只挂载当前选中设备的 DeviceView
-        self.content = ttk.Frame(self)
-        self.content.pack(fill='both', expand=True, padx=6, pady=(0, 6))
+        # 原生 Notebook：单行页签，样式与串口调试助手一致
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill='both', expand=True, padx=6, pady=(0, 6))
+        self.nb.bind('<<NotebookTabChanged>>', self._on_tab_changed)
 
     def freeze(self):
         """停止服务：冻结标签页，保留最后一屏和所有缓存"""
@@ -1101,60 +1135,27 @@ class NetTabs(ttk.Frame):
     def unfreeze(self):
         self.freeze_display = False
 
-    def _on_tabarea_configure(self, event=None):
-        # 只在宽度变化时重排（换行导致高度变化，忽略以免递归）
-        self._relayout_tabs(force=False)
-
-    def _relayout_tabs(self, force=False):
-        """按可用宽度把标签排到多行，保证每个标签完整可见。"""
-        width = self.tabarea.winfo_width()
-        if width <= 1:
-            return   # 尚未映射
-        if not force and width == self._last_tab_width:
+    def _on_tab_changed(self, event=None):
+        """用户点击页签时同步 selected_key，并重放该页历史。"""
+        cur = self.nb.select()
+        if not cur:
             return
-        self._last_tab_width = width
-        if not self.tab_buttons:
-            return
-        # 先把所有标签撤销布局，再用 grid 按宽度重新排到多行。
-        # 标签的 master 就是 tabarea（不是中间 Frame），避免 pack(in_=row) 的间接父问题。
-        for btn in self.tab_buttons.values():
-            btn.grid_forget()
-        avail = max(60, width - 10)
-        row = 0
-        col = 0
-        used = 0
         for key, view in self.views.items():
-            btn = self.tab_buttons.get(key)
-            if btn is None:
-                continue
-            bw = btn.winfo_reqwidth() + 6
-            if col > 0 and used + bw > avail:
-                row += 1
-                col = 0
-                used = 0
-            btn.grid(row=row, column=col, sticky='w', padx=3, pady=1)
-            used += bw
-            col += 1
+            if str(view) == str(cur):
+                if key != self.selected_key:
+                    self.selected_key = key
+                    view.redraw()
+                break
 
     def _select_tab(self, key):
-        """切换当前显示的设备页，并高亮对应标签。"""
-        if key not in self.views:
+        """切换当前页签并更新选中态。"""
+        view = self.views.get(key)
+        if view is None:
             return
         self.selected_key = key
-        for k, view in self.views.items():
-            if k == key:
-                if not view.winfo_ismapped():
-                    view.pack(fill='both', expand=True)
-                    view.redraw()   # 首次显示时重放历史 + 参数
-            else:
-                view.pack_forget()
-        for k, btn in self.tab_buttons.items():
-            sel = (k == key)
-            btn.configure(
-                relief=('sunken' if sel else 'raised'),
-                background=(self.TAB_BG_SEL if sel else self.TAB_BG),
-                foreground=(self.TAB_FG_SEL if sel else self.TAB_FG),
-                font=(self.TAB_FONT_SEL if sel else self.TAB_FONT))
+        if str(self.nb.select()) != str(view):
+            self.nb.select(view)
+        view.redraw()   # 切换时重放积累的历史
 
     def _find_reusable(self, key, addr, partno, addrs):
         """找可复用的页签：同 dev_key / 同 PART_NO / addr 有交集（重连换端口）。"""
@@ -1171,7 +1172,7 @@ class NetTabs(ttk.Frame):
         return None, None
 
     def sync_clients(self):
-        """按当前在线连接同步标签：新设备建标签、掉线删标签、重连复用。"""
+        """按当前在线连接同步页签：新设备建页签、掉线删页签、重连复用。"""
         if self.freeze_display:
             return
         clients = self.list_clients_cb()   # [(slot, addr, partno, seq)]
@@ -1186,10 +1187,26 @@ class NetTabs(ttk.Frame):
             self.addr_to_slot[addr] = slot
             self.addr_to_partno[addr] = partno
 
-        # 按设备分组：同一 PART_NO 只留最新端口（seq 最大）
+        # 同一 IP 的多个连接 = 同一设备重连换源端口，不能按 IP:PORT 拆成多个页签。
+        # 先按 IP 收集已识别的 PART_NO（部分连接可能识别、部分未识别）。
+        ip_partno = {}
+        for slot, addr, partno, seq in clients:
+            if partno:
+                ip = addr.rsplit(':', 1)[0]
+                if ip not in ip_partno or seq > ip_partno[ip][1]:
+                    ip_partno[ip] = (partno, seq)
+
+        def dev_key(addr, partno):
+            if partno:
+                return partno
+            ip = addr.rsplit(':', 1)[0]
+            got = ip_partno.get(ip)
+            return got[0] if got else ('IP:' + ip)
+
+        # 按设备分组：同一 PART_NO / 同一 IP 只留最新端口（seq 最大）
         by_dev = {}
         for slot, addr, partno, seq in clients:
-            key = partno or ('ADDR:' + addr)
+            key = dev_key(addr, partno)
             if key not in by_dev or seq > by_dev[key][3]:
                 by_dev[key] = (slot, addr, partno, seq)
 
@@ -1199,49 +1216,43 @@ class NetTabs(ttk.Frame):
             # 该设备（同 key）在当前所有连接里出现的 addr
             addrs = set()
             for s2, a2, p2, _ in clients:
-                if (p2 or ('ADDR:' + a2)) == key:
+                if dev_key(a2, p2) == key:
                     addrs.add(a2)
             old_key, view = self._find_reusable(key, addr, partno, addrs)
             if view is None:
-                view = DeviceView(self.content, key, self.send_cb, self.hold_scroll_cb)
+                view = DeviceView(self.nb, key, self.send_cb, self.hold_scroll_cb)
                 self.views[key] = view
-                btn = tk.Label(self.tabarea, text=view.title(), cursor='hand2',
-                               relief='raised', background=self.TAB_BG,
-                               foreground=self.TAB_FG, font=self.TAB_FONT)
-                btn.bind('<Button-1>', lambda e, k=key: self._select_tab(k))
-                self.tab_buttons[key] = btn
+                self.nb.add(view, text=view.title())
                 tabs_changed = True
                 if self.selected_key is None:
                     self.selected_key = key
             elif old_key != key:
-                # PART_NO 从识别前迁移到识别后：换字典 key，标签/页签对象复用
+                # PART_NO 从识别前迁移到识别后：换字典 key，页签对象复用
                 self.views.pop(old_key, None)
                 self.views[key] = view
                 view.dev_key = key
-                btn = self.tab_buttons.pop(old_key, None)
-                if btn is not None:
-                    self.tab_buttons[key] = btn
-                    btn.bind('<Button-1>', lambda e, k=key: self._select_tab(k))
                 if self.selected_key == old_key:
                     self.selected_key = key
                 tabs_changed = True
-            view.bind_client(addr, slot, partno)
-            btn = self.tab_buttons.get(key)
-            if btn is not None and btn.cget('text') != view.title():
-                btn.configure(text=view.title())
+            ip = addr.rsplit(':', 1)[0]
+            known = ip_partno.get(ip)
+            shown_partno = partno or (known[0] if known else None)
+            view.bind_client(addr, slot, shown_partno)
+            # 标题随端口/PART_NO 变化更新
+            title = view.title()
+            if self.nb.tab(view, 'text') != title:
+                self.nb.tab(view, text=title)
                 tabs_changed = True
             # 被去重淘汰的连接也路由到本页签
             for s2, a2, p2, _ in clients:
-                if (p2 or ('ADDR:' + a2)) == key:
+                if dev_key(a2, p2) == key:
                     self.addr_to_view[a2] = view
 
-        # 掉线设备：该 dev_key 已无在线连接 → 删除标签和页签
+        # 掉线设备：该 dev_key 已无在线连接 → 删除页签
         for key in list(self.views):
             if key not in by_dev:
                 view = self.views.pop(key)
-                btn = self.tab_buttons.pop(key, None)
-                if btn is not None:
-                    btn.destroy()
+                self.nb.forget(view)
                 view.destroy()
                 if self.selected_key == key:
                     self.selected_key = None
@@ -1252,8 +1263,6 @@ class NetTabs(ttk.Frame):
         if tabs_changed or self.selected_key != prev_sel:
             if self.selected_key is not None:
                 self._select_tab(self.selected_key)
-        # 每次都重排：首帧连接时 tabarea 可能刚获得宽度，必须保证标签落位
-        self._relayout_tabs(force=True)
 
     def queue_data(self, name, direction, data):
         addr = self.name_to_addr.get(name)
@@ -1279,7 +1288,6 @@ class NetTabs(ttk.Frame):
         return bool(self.views)
 
 
-# ==================== 主窗口 ====================
 class IPScannerWindow:
     """独立局域网 IP 扫描窗口：并发 ping + ARP + 名称反查，结果表格展示。"""
 
@@ -1485,36 +1493,56 @@ class BleParamWindow:
         ttk.Label(top, text='当前设备:', font=('Consolas', 10, 'bold')).pack(side='left')
         ttk.Label(top, textvariable=self.dev_var, foreground='#0057b8',
                   font=('Consolas', 10)).pack(side='left', padx=(4, 0))
+        self.tip_var = tk.StringVar(value='')
+        self.tip_label = ttk.Label(top, textvariable=self.tip_var,
+                                   foreground='#b26a00')
+        self.tip_label.pack(side='left', padx=(12, 0))
 
-        # 参数表（长内容如 0x13 UUID 由下方详情框完整换行显示）
+        # 参数表：自定义可滚动行列表，长内容（如 0x13 UUID）在单元格内直接换行、行高自动增加
         pf = ttk.Frame(self.win)
         pf.pack(fill='both', expand=True, padx=8, pady=4)
-        ttk.Label(pf, text='BLE 参数（点击「读取BLE参数」获取全部参数）:').pack(anchor='w')
-        cols = ('idx', 'name', 'raw', 'desc')
-        self.tree = ttk.Treeview(pf, columns=cols, show='headings', height=9)
-        for key, title, width in (('idx', 'Index', 70), ('name', '参数', 200),
-                                  ('raw', '原始值', 300), ('desc', '解析结果', 300)):
-            self.tree.heading(key, text=title)
-            self.tree.column(key, width=width, anchor='w', stretch=False)
-        self.tree.pack(fill='both', expand=True)
-        self.tree.bind('<<TreeviewSelect>>', self._on_tree_select)
+        self.params_hint = ttk.Label(pf, text='BLE 参数（点击「读取BLE参数」获取全部参数）:')
+        self.params_hint.pack(anchor='w')
 
-        # 详情框：选中行的完整原始值/解析结果，自动换行不截断
-        df = ttk.Frame(self.win)
-        df.pack(fill='x', padx=8, pady=(2, 2))
-        ttk.Label(df, text='详情（自动换行）:').pack(anchor='w')
-        self.detail = scrolledtext.ScrolledText(
-            df, wrap='word', height=4,
-            font=('Consolas', 9) if sys.platform == 'win32' else ('Courier New', 9),
-            background='#fafafa', foreground='#1e1e1e')
-        self.detail.pack(fill='x')
-        self.detail.configure(state='disabled')
+        self._col_widths = (62, 170, 280, 300)
+        self._cell_font = (('Consolas', 9) if sys.platform == 'win32'
+                           else ('Courier New', 9))
+        head = tk.Frame(pf, bg='#e0e0e0', height=22)
+        head.pack(fill='x', pady=(2, 0))
+        for c, (title, w) in enumerate(zip(
+                ('Index', '参数', '原始值', '解析结果'), self._col_widths)):
+            head.grid_columnconfigure(c, minsize=w, weight=0)
+            tk.Label(head, text=title, anchor='w', bg='#e0e0e0',
+                     font=(self._cell_font[0], 9, 'bold')).grid(
+                row=0, column=c, sticky='w', ipadx=4)
+
+        self.param_canvas = tk.Canvas(pf, bg='#ffffff', highlightthickness=0)
+        self.param_scroll = ttk.Scrollbar(pf, orient='vertical',
+                                          command=self.param_canvas.yview)
+        self.param_canvas.configure(yscrollcommand=self.param_scroll.set)
+        self.param_canvas.pack(side='left', fill='both', expand=True)
+        self.param_scroll.pack(side='right', fill='y')
+        self.rows_frame = tk.Frame(self.param_canvas, bg='#ffffff')
+        self._canvas_win = self.param_canvas.create_window(
+            (0, 0), window=self.rows_frame, anchor='nw')
+        self.rows_frame.bind('<Configure>',
+                             lambda e: self.param_canvas.configure(
+                                 scrollregion=self.param_canvas.bbox('all')))
+        self.param_canvas.bind('<Configure>', self._on_canvas_configure)
+        self.param_canvas.bind('<Enter>',
+                               lambda e: self.param_canvas.bind_all(
+                                   '<MouseWheel>', self._on_mousewheel))
+        self.param_canvas.bind('<Leave>',
+                               lambda e: self.param_canvas.unbind_all('<MouseWheel>'))
+        self._row_widgets = []
+        self._sel_row = None
 
         # 读取 / 设置 操作栏
         bar = ttk.Frame(self.win)
         bar.pack(fill='x', padx=8, pady=(4, 8))
-        ttk.Button(bar, text='读取BLE参数', width=13,
-                   command=self._read_params).pack(side='left')
+        self.read_btn = ttk.Button(bar, text='读取BLE参数', width=13,
+                                   command=self._read_params)
+        self.read_btn.pack(side='left')
         ttk.Label(bar, text='参数:').pack(side='left', padx=(10, 2))
         self.set_param_var = tk.StringVar()
         self.set_param_combo = ttk.Combobox(
@@ -1527,8 +1555,9 @@ class BleParamWindow:
         self.set_value_entry = ttk.Entry(bar, width=22)
         self.set_value_entry.pack(side='left', padx=(2, 2))
         self.set_value_entry.bind('<Return>', lambda e: self._set_param())
-        ttk.Button(bar, text='设置参数', width=10,
-                   command=self._set_param).pack(side='left', padx=(6, 2))
+        self.set_btn = ttk.Button(bar, text='设置参数', width=10,
+                                  command=self._set_param)
+        self.set_btn.pack(side='left', padx=(6, 2))
 
         self.win.protocol('WM_DELETE_WINDOW', self.close)
         self._sync()   # 立即显示当前标签设备
@@ -1541,45 +1570,90 @@ class BleParamWindow:
     def _sync(self, force=False):
         """把参数表同步成当前选中设备的参数；设备切换或参数变化才重绘。"""
         view = self._current()
+        supported = is_ble_param_supported(view.partno) if view is not None else False
         if view is None:
             self._cur_view = None
             self.dev_var.set('（未连接设备）')
             sig = None
+            tip, hint = '', 'BLE 参数（点击「读取BLE参数」获取全部参数）:'
+        elif not view.partno:
+            self._cur_view = view
+            self.dev_var.set('---- / %s' % (view.addr or '-'))
+            sig = (id(view), None, view.addr, False)
+            tip, hint = ('（PART_NO 未识别，暂不可读写）',
+                         'BLE 参数（等待设备识别 PART_NO）:')
+        elif not supported:
+            self._cur_view = view
+            self.dev_var.set('%s / %s' % (view.partno, view.addr or '-'))
+            sig = (id(view), view.partno, view.addr, False)
+            tip = '该类型基站不支持蓝牙参数设置，读写已禁用'
+            hint = 'BLE 参数：%s 为非 91 系列设备（物联网基站/单元），协议无 BLE 参数命令' % view.partno
         else:
             self._cur_view = view
-            self.dev_var.set('%s / %s' % (view.partno or '----', view.addr or '-'))
-            sig = (id(view), view.partno, view.addr, tuple(tuple(r) for r in view.params))
+            self.dev_var.set('%s / %s' % (view.partno, view.addr or '-'))
+            sig = (id(view), view.partno, view.addr,
+                   tuple(tuple(r) for r in view.params))
+            tip, hint = '', 'BLE 参数（点击「读取BLE参数」获取全部参数）:'
+
+        self.tip_var.set(tip)
+        self.params_hint.configure(text=hint)
+        # state 只在变化时应用，避免每轮轮询重设输入框打断用户输入
+        state = 'normal' if supported else 'disabled'
+        combo_state = 'readonly' if supported else 'disabled'
+        state_sig = (state, combo_state)
+        if getattr(self, '_state_sig', None) != state_sig:
+            self._state_sig = state_sig
+            self.read_btn.configure(state=state)
+            self.set_btn.configure(state=state)
+            self.set_param_combo.configure(state=combo_state)
+            self.set_value_entry.configure(state=state)
+
         if force or sig != self._shown_sig:
             self._shown_sig = sig
-            for item in self.tree.get_children():
-                self.tree.delete(item)
-            if view is not None:
-                for row in view.params:
-                    self.tree.insert('', 'end', values=row)
-                # 重绘后默认选中首行，保证详情框有内容（含 0x13 长 UUID）
-                first = self.tree.get_children()
-                if first:
-                    self.tree.selection_set(first[0])
-            self._show_detail()
+            self._redraw_params(view.params if (view is not None and supported) else [])
 
-    def _on_tree_select(self, event=None):
-        self._show_detail()
+    def _on_canvas_configure(self, event=None):
+        """窗口缩放时让内部行容器撑满画布宽度。"""
+        self.param_canvas.itemconfigure(self._canvas_win, width=event.width)
 
-    def _show_detail(self):
-        """把选中行的原始值/解析结果完整写入详情框，自动换行不截断。"""
-        sel = self.tree.selection()
-        self.detail.configure(state='normal')
-        self.detail.delete('1.0', 'end')
-        if sel:
-            row = self.tree.item(sel[0], 'values')
-            if len(row) >= 4:
-                # 原始值按 2 字节一组分行，避免超长 hex 挤成一行
-                raw = str(row[2])
-                chunks = [raw[i:i + 12] for i in range(0, len(raw), 12)] or ['']
-                text = ('参数: %s  %s\n原始值: %s\n解析结果: %s' % (
-                    row[0], row[1], '\n        '.join(chunks), row[3]))
-                self.detail.insert('end', text)
-        self.detail.configure(state='disabled')
+    def _on_mousewheel(self, event):
+        if self.param_canvas.winfo_exists():
+            self.param_canvas.yview_scroll(int(-1 * (event.delta / 120)), 'units')
+
+    def _redraw_params(self, rows):
+        """重建参数行；每格 Label 按 wraplength 自动换行，行高随之增加。"""
+        for w in self.rows_frame.winfo_children():
+            w.destroy()
+        self._row_widgets = []
+        self._sel_row = None
+        for i, row in enumerate(rows):
+            bg = '#ffffff' if i % 2 == 0 else '#fafafa'
+            line = tk.Frame(self.rows_frame, bg=bg)
+            line.pack(fill='x')
+            # columnconfigure(minsize) 固定像素列宽；Label 不设 width，靠 wraplength 换行撑高
+            for c, w in enumerate(self._col_widths):
+                line.grid_columnconfigure(c, minsize=w, weight=0)
+            labels = []
+            for c, (text, w) in enumerate(zip(row, self._col_widths)):
+                lbl = tk.Label(line, text=str(text), wraplength=w - 10,
+                               justify='left', anchor='nw', bg=bg,
+                               font=self._cell_font, padx=4, pady=3)
+                lbl.grid(row=0, column=c, sticky='nw')
+                lbl.bind('<Button-1>', lambda e, k=i: self._select_row(k))
+                labels.append(lbl)
+            line.bind('<Button-1>', lambda e, k=i: self._select_row(k))
+            self._row_widgets.append((line, labels))
+        if self._row_widgets:
+            self._select_row(0)
+
+    def _select_row(self, idx):
+        """点击行高亮（蓝色），替代原 Treeview 的选中态。"""
+        for i, (line, labels) in enumerate(self._row_widgets):
+            bg = '#dceaf7' if i == idx else ('#ffffff' if i % 2 == 0 else '#fafafa')
+            line.configure(bg=bg)
+            for lbl in labels:
+                lbl.configure(bg=bg)
+        self._sel_row = idx
 
     def _poll(self):
         if self._closed:
@@ -1595,6 +1669,11 @@ class BleParamWindow:
         view = self._current()
         if view is None:
             messagebox.showwarning('提示', '当前没有已连接的设备页签', parent=self.win)
+            return
+        if not is_ble_param_supported(view.partno):
+            messagebox.showwarning(
+                '不支持', '当前设备 %s 不是 91 系列 Locator，协议不支持 BLE 参数读取' % (
+                    view.partno or '（PART_NO 未识别）'), parent=self.win)
             return
         frame = build_88_query_frame(view.partno)
         if frame is None:
@@ -1612,6 +1691,11 @@ class BleParamWindow:
         if not view.partno:
             messagebox.showwarning('提示', '当前设备尚未识别 PART_NO，无法设置参数',
                                    parent=self.win)
+            return
+        if not is_ble_param_supported(view.partno):
+            messagebox.showwarning(
+                '不支持', '当前设备 %s 不是 91 系列 Locator，协议不支持 BLE 参数设置' % (
+                    view.partno, ), parent=self.win)
             return
         label = self.set_param_var.get()
         try:
