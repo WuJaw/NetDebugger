@@ -1106,9 +1106,12 @@ class DeviceView(ttk.Frame):
 
 
 class NetTabs(ttk.Frame):
-    """设备标签栏：原生 ttk.Notebook，与串口调试助手页签样式一致。
-    连接自动建页签、掉线自动删除、同 PART_NO 重连复用；页签超出宽度时
-    由 Notebook 自带左右滚动箭头，选中页签完整显示。"""
+    """设备标签栏：多行原生 ttk.Notebook，与串口调试助手页签样式一致。
+    每 PER_ROW 个页签占一行，每行是一个独立的原生 Notebook（内容区压到
+    1px，只显示标签条）；所有行共用一个内容区显示当前选中的 DeviceView。
+    连接自动建页签、掉线自动删除、同 PART_NO 重连复用。"""
+
+    PER_ROW = 6   # 每行页签数，超过就自动加行
 
     def __init__(self, parent, send_cb, list_clients_cb, hold_scroll_cb=None):
         super().__init__(parent)
@@ -1123,10 +1126,17 @@ class NetTabs(ttk.Frame):
         self.freeze_display = False
         self.selected_key = None
 
-        # 原生 Notebook：单行页签，样式与串口调试助手一致
-        self.nb = ttk.Notebook(self)
-        self.nb.pack(fill='both', expand=True, padx=6, pady=(0, 6))
-        self.nb.bind('<<NotebookTabChanged>>', self._on_tab_changed)
+        self._rebuilding = False
+        self.rows = []           # [ttk.Notebook]，每行一个
+        self.key_to_tab = {}     # dev_key -> (row_index, tab_widget)
+
+        # 多行标签区：每行一个原生 Notebook，只显示标签条
+        self.tab_frame = ttk.Frame(self)
+        self.tab_frame.pack(fill='x', padx=6, pady=(0, 2))
+
+        # 共用的内容区：当前选中的 DeviceView pack 在这里
+        self.content_host = ttk.Frame(self)
+        self.content_host.pack(fill='both', expand=True, padx=6, pady=(0, 6))
 
     def freeze(self):
         """停止服务：冻结标签页，保留最后一屏和所有缓存"""
@@ -1135,27 +1145,97 @@ class NetTabs(ttk.Frame):
     def unfreeze(self):
         self.freeze_display = False
 
+    def _tab_of(self, key):
+        """返回 (row_notebook, tab_widget)；key 不存在返回 (None, None)。"""
+        info = self.key_to_tab.get(key)
+        if not info:
+            return None, None
+        idx, tab = info
+        if idx >= len(self.rows):
+            return None, None
+        return self.rows[idx], tab
+
     def _on_tab_changed(self, event=None):
-        """用户点击页签时同步 selected_key，并重放该页历史。"""
-        cur = self.nb.select()
-        if not cur:
+        """用户点击某行页签时同步 selected_key，并把内容区切到该设备。"""
+        if self._rebuilding:
             return
+        # 找出事件来自哪一行
+        src = event.widget if event else None
+        for row in self.rows:
+            if src is not None and str(row) != str(src):
+                continue
+            cur = row.select()
+            if not cur:
+                continue
+            for key, (idx, tab) in self.key_to_tab.items():
+                if str(tab) == str(cur):
+                    if key != self.selected_key:
+                        self.selected_key = key
+                        self._show_current()
+                    return
+
+    def _show_current(self):
+        """把当前选中的 DeviceView 放到共用内容区顶端，其余隐藏。"""
+        cur = self.views.get(self.selected_key)
         for key, view in self.views.items():
-            if str(view) == str(cur):
-                if key != self.selected_key:
-                    self.selected_key = key
-                    view.redraw()
-                break
+            if view is cur:
+                view.pack(fill='both', expand=True)
+            else:
+                view.pack_forget()
+        if cur is not None:
+            cur.redraw()
 
     def _select_tab(self, key):
-        """切换当前页签并更新选中态。"""
+        """切换当前页签并更新选中态（含对应行的 Notebook 高亮）。"""
         view = self.views.get(key)
         if view is None:
             return
         self.selected_key = key
-        if str(self.nb.select()) != str(view):
-            self.nb.select(view)
-        view.redraw()   # 切换时重放积累的历史
+        row, tab = self._tab_of(key)
+        if row is not None and tab is not None and str(row.select()) != str(tab):
+            self._rebuilding = True   # 抑制事件，_show_current 统一处理
+            try:
+                row.select(tab)
+            finally:
+                self._rebuilding = False
+        self._show_current()
+
+    def _rebuild_rows(self):
+        """按当前设备顺序重建多行标签：每 PER_ROW 个一行，超出自动加行。
+        tab 只放占位 Frame（原生外观），真正的 DeviceView 放在共用内容区。"""
+        self._rebuilding = True
+        try:
+            for row in self.rows:
+                row.destroy()
+            self.rows = []
+            self.key_to_tab = {}
+
+            keys = list(self.views.keys())
+            for start in range(0, len(keys), self.PER_ROW):
+                chunk = keys[start:start + self.PER_ROW]
+                row = ttk.Notebook(self.tab_frame, height=1)
+                row.pack(fill='x', side='top', pady=(0, 2))
+                row.bind('<<NotebookTabChanged>>', self._on_tab_changed)
+                self.rows.append(row)
+                for key in chunk:
+                    tab = ttk.Frame(row)
+                    row.add(tab, text=self.views[key].title())
+                    self.key_to_tab[key] = (len(self.rows) - 1, tab)
+
+            # 恢复选中态到对应行的对应 tab
+            if self.selected_key is not None:
+                row, tab = self._tab_of(self.selected_key)
+                if row is not None and tab is not None:
+                    row.select(tab)
+        finally:
+            # row.add()/select() 产生的 <<NotebookTabChanged>> 事件排队到事件循环，
+            # 若此处立刻清标志，事件处理时会误把最后一行当成用户点击。
+            # 延迟到 after_idle，让排队事件在抑制期内先被消费掉。
+            self.after_idle(self._end_rebuild)
+
+    def _end_rebuild(self):
+        self._rebuilding = False
+        self._show_current()
 
     def _find_reusable(self, key, addr, partno, addrs):
         """找可复用的页签：同 dev_key / 同 PART_NO / addr 有交集（重连换端口）。"""
@@ -1220,9 +1300,8 @@ class NetTabs(ttk.Frame):
                     addrs.add(a2)
             old_key, view = self._find_reusable(key, addr, partno, addrs)
             if view is None:
-                view = DeviceView(self.nb, key, self.send_cb, self.hold_scroll_cb)
+                view = DeviceView(self.content_host, key, self.send_cb, self.hold_scroll_cb)
                 self.views[key] = view
-                self.nb.add(view, text=view.title())
                 tabs_changed = True
                 if self.selected_key is None:
                     self.selected_key = key
@@ -1238,10 +1317,9 @@ class NetTabs(ttk.Frame):
             known = ip_partno.get(ip)
             shown_partno = partno or (known[0] if known else None)
             view.bind_client(addr, slot, shown_partno)
-            # 标题随端口/PART_NO 变化更新
-            title = view.title()
-            if self.nb.tab(view, 'text') != title:
-                self.nb.tab(view, text=title)
+            # 标题随端口/PART_NO 变化更新（重建时统一刷到 tab 上）
+            if getattr(view, '_tab_title', None) != view.title():
+                view._tab_title = view.title()
                 tabs_changed = True
             # 被去重淘汰的连接也路由到本页签
             for s2, a2, p2, _ in clients:
@@ -1252,7 +1330,7 @@ class NetTabs(ttk.Frame):
         for key in list(self.views):
             if key not in by_dev:
                 view = self.views.pop(key)
-                self.nb.forget(view)
+                self.key_to_tab.pop(key, None)
                 view.destroy()
                 if self.selected_key == key:
                     self.selected_key = None
@@ -1260,9 +1338,11 @@ class NetTabs(ttk.Frame):
 
         if self.selected_key is None and self.views:
             self.selected_key = next(iter(self.views))
-        if tabs_changed or self.selected_key != prev_sel:
-            if self.selected_key is not None:
-                self._select_tab(self.selected_key)
+        if tabs_changed:
+            # 设备集合/标题变化 → 按 PER_ROW 重建全部行（新增/减少行数）
+            self._rebuild_rows()
+        elif self.selected_key != prev_sel:
+            self._select_tab(self.selected_key)
 
     def queue_data(self, name, direction, data):
         addr = self.name_to_addr.get(name)
