@@ -46,7 +46,7 @@ def _set_window_icon(win):
 
 
 # ==================== 配置 ====================
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 
 MAX_TCP_CLIENTS   = 512   # 资源保护上限（非槽位），设备按 IP:PORT 标识
 LOG_DIR           = 'logs'
@@ -1960,7 +1960,7 @@ class App:
         """标题栏实时显示当前 TCP 连接数。"""
         with self.tcp.lock:
             n = len(self.tcp.clients)
-        title = '网络调试助手  |  TCP Server x%d' % n
+        title = '网络调试助手 V%s  |  TCP Server x%d' % (VERSION, n)
         if title != self._last_title:
             self._last_title = title
             self.root.title(title)
