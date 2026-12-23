@@ -2,7 +2,7 @@
 """
 网络调试助手（独立版）
 ========================================
-- TCP Server : 最多 512 路设备主动连入（槽位 NET01~NET512）
+- TCP Server : 最多 512 路设备主动连入（无槽位，按 IP:PORT 标识，左侧设备列表）
 - UI         : 单页 + 下拉框选已连设备（IP:端口），显示/发送都针对选中设备
 - 日志       : 每设备每小时一个文件，按 日期/小时 分文件夹 logs/20261207/10/91400022_20261207_10.log，缓冲写入 + 每秒 flush
 - UI         : tkinter（标准库，零额外依赖）
@@ -48,7 +48,7 @@ def _set_window_icon(win):
 # ==================== 配置 ====================
 VERSION = '1.0.0'
 
-MAX_TCP_CLIENTS   = 512
+MAX_TCP_CLIENTS   = 512   # 资源保护上限（非槽位），设备按 IP:PORT 标识
 LOG_DIR           = 'logs'
 FLUSH_INTERVAL    = 1.0     # 日志刷盘周期（秒）
 UI_POLL_MS        = 100     # UI 刷新周期（毫秒）
@@ -804,7 +804,7 @@ def port_has_listener(host, port):
 
 # ==================== TCP 服务端 ====================
 class TCPServer:
-    """阻塞式 socket + 每连接一线程；槽位 0~(MAX_TCP_CLIENTS-1) 对应 NET01~NETxxx"""
+    """阻塞式 socket + 每连接一线程；无槽位，按 'IP:PORT' 唯一标识连接"""
 
     def __init__(self, host, port, ui_q, log_mgr, hb_enabled_cb=None):
         self.host = host
@@ -814,7 +814,7 @@ class TCPServer:
         self.hb_enabled_cb = hb_enabled_cb or (lambda: False)
         self.sock = None
         self.running = False
-        self.clients = {}       # slot -> dict(conn, addr, log, stop, thread)
+        self.clients = {}       # 'IP:PORT' -> dict(conn, addr_tuple, log, stop, thread)
         self.lock = threading.Lock()
         self.server_thread = None
         self.conn_seq = 0       # 连接序号，用于识别同一设备的最新端口
@@ -870,42 +870,38 @@ class TCPServer:
                 continue
             except OSError:
                 break
-            slot = self._alloc_slot()
-            if slot is None:
+            name = '%s:%d' % (addr[0], addr[1])
+            with self.lock:
+                if len(self.clients) >= MAX_TCP_CLIENTS and name not in self.clients:
+                    full = True
+                else:
+                    full = False
+                    self.conn_seq += 1
+                    seq = self.conn_seq
+            if full:
                 try:
-                    conn.sendall(('BUSY: max %d clients\r\n' % MAX_TCP_CLIENTS).encode('ascii'))
+                    conn.sendall(('BUSY: max %d connections\r\n' % MAX_TCP_CLIENTS).encode('ascii'))
                 except OSError:
                     pass
                 conn.close()
-                self._sys('拒绝新连接 %s:%d（槽位已满 %d）' % (addr[0], addr[1], MAX_TCP_CLIENTS))
+                self._sys('拒绝新连接 %s（已达上限 %d）' % (name, MAX_TCP_CLIENTS))
                 continue
             conn.settimeout(0.5)
-            name = 'NET%02d' % (slot + 1)
-            log = self.log_mgr.get(name, '%s:%d' % (addr[0], addr[1]))
+            # 日志前缀先用清洗后的 IP_端口（识别 PART_NO 后自动切换）
+            log = self.log_mgr.get('%s_%d' % (addr[0], addr[1]), name)
             stop = threading.Event()
-            with self.lock:
-                self.conn_seq += 1
-                seq = self.conn_seq
             cli = {'conn': conn, 'addr': addr, 'log': log, 'stop': stop,
                    'thread': None, 'send_lock': threading.Lock(),
                    'part_no': None, 'seq': seq}
             with self.lock:
-                self.clients[slot] = cli
-            t = threading.Thread(target=self._client_loop, args=(slot, cli), daemon=True)
+                self.clients[name] = cli
+            t = threading.Thread(target=self._client_loop, args=(name, cli), daemon=True)
             cli['thread'] = t
             t.start()
-            self.ui_q.put(('status', name, 'connected', '%s:%d' % (addr[0], addr[1])))
-            self._sys('%s 接入 %s:%d' % (name, addr[0], addr[1]))
+            self.ui_q.put(('status', name, 'connected', name))
+            self._sys('%s 接入' % name)
 
-    def _alloc_slot(self):
-        with self.lock:
-            for i in range(MAX_TCP_CLIENTS):
-                if i not in self.clients:
-                    return i
-        return None
-
-    def _client_loop(self, slot, cli):
-        name = 'NET%02d' % (slot + 1)
+    def _client_loop(self, name, cli):
         conn = cli['conn']
         log = cli['log']
         stop = cli['stop']
@@ -949,21 +945,21 @@ class TCPServer:
         except OSError:
             pass
         with self.lock:
-            if self.clients.get(slot) is cli:
-                self.clients.pop(slot, None)
+            if self.clients.get(name) is cli:
+                self.clients.pop(name, None)
         self.ui_q.put(('status', name, 'disconnected', ''))
         self._sys('%s 断开' % name)
 
     def list_clients(self):
-        """返回已连设备 [(slot, 'IP:PORT', PART_NO或None, seq), ...]，供 UI 下拉框刷新"""
+        """返回已连设备 [('IP:PORT', PART_NO或None, seq), ...]"""
         with self.lock:
-            return [(slot, '%s:%d' % (cli['addr'][0], cli['addr'][1]),
-                     cli['part_no'], cli['seq'])
-                    for slot, cli in sorted(self.clients.items())]
+            return [(name, cli['part_no'], cli['seq'])
+                    for name, cli in sorted(self.clients.items(),
+                                            key=lambda kv: kv[1]['seq'])]
 
-    def send(self, slot, data):
+    def send(self, name, data):
         with self.lock:
-            cli = self.clients.get(slot)
+            cli = self.clients.get(name)
         if not cli:
             return False, '无连接'
         with cli['send_lock']:
@@ -972,7 +968,7 @@ class TCPServer:
             except OSError as e:
                 return False, str(e)
         cli['log'].write('TX', data)
-        self.ui_q.put(('data', 'NET%02d' % (slot + 1), 'TX', data))
+        self.ui_q.put(('data', name, 'TX', data))
         return True, ''
 
     def _sys(self, msg):
@@ -982,13 +978,12 @@ class TCPServer:
 # ==================== 单设备页 + 设备标签页管理 ====================
 class DeviceView(ttk.Frame):
     """单个设备页：显示区 + BLE 参数表 + 发送区（无下拉框）。
-    一台设备（同一 dev_key）一个实例，重连换端口时复用、更新 addr/slot。"""
+    一台设备（同一 dev_key）一个实例，重连换端口时复用、更新 addr。"""
 
     def __init__(self, parent, dev_key, send_cb, hold_scroll_cb=None):
         super().__init__(parent)
         self.dev_key = dev_key
         self.addr = None        # 当前绑定的 'IP:PORT'
-        self.slot = None        # 当前绑定的槽位
         self.partno = None      # 已识别的 PART_NO
         self.addrs = set()      # 该设备出现过的所有 addr（用于重连复用判定）
         self.send_cb = send_cb
@@ -1026,10 +1021,9 @@ class DeviceView(ttk.Frame):
         """页签标题：PART_NO（未识别显示 ----）+ 当前端口"""
         return '%s / %s' % (self.partno or '----', self.addr or '-')
 
-    def bind_client(self, addr, slot, partno):
+    def bind_client(self, addr, partno):
         """重连换端口时更新绑定，历史与参数保留。"""
         self.addr = addr
-        self.slot = slot
         if partno:
             self.partno = partno
         if addr:
@@ -1077,10 +1071,10 @@ class DeviceView(ttk.Frame):
         self.params = rows
 
     def send_bytes(self, data):
-        if self.slot is None:
+        if self.addr is None:
             messagebox.showwarning('提示', '该设备当前未连接', parent=self)
             return False
-        ok, err = self.send_cb(self.slot, data)
+        ok, err = self.send_cb(self.addr, data)
         if not ok:
             messagebox.showwarning('发送失败', err, parent=self)
         return ok
@@ -1118,8 +1112,6 @@ class NetTabs(ttk.Frame):
         self.list_clients_cb = list_clients_cb
         self.hold_scroll_cb = hold_scroll_cb or (lambda: False)
         self.views = {}          # dev_key -> DeviceView
-        self.name_to_addr = {}   # 'NETxx' -> 'IP:PORT'
-        self.addr_to_slot = {}   # 'IP:PORT' -> slot
         self.addr_to_partno = {} # 'IP:PORT' -> PART_NO 或 None
         self.addr_to_view = {}   # 'IP:PORT' -> DeviceView（含被去重淘汰的连接）
         self.freeze_display = False
@@ -1136,7 +1128,7 @@ class NetTabs(ttk.Frame):
         self.tab_frame.pack(side='left', fill='y', padx=(6, 4), pady=(0, 6))
         self.dev_tree = ttk.Treeview(
             self.tab_frame,
-            columns=('dev', 'addr', 'slot'),
+            columns=('dev', 'addr'),
             show='headings',
             selectmode='browse',
             style='Dev.Treeview',
@@ -1144,10 +1136,8 @@ class NetTabs(ttk.Frame):
         )
         self.dev_tree.heading('dev', text='设备')
         self.dev_tree.heading('addr', text='地址')
-        self.dev_tree.heading('slot', text='槽位')
         self.dev_tree.column('dev', width=108, anchor='w', stretch=False)
-        self.dev_tree.column('addr', width=132, anchor='w', stretch=False)
-        self.dev_tree.column('slot', width=48, anchor='center', stretch=False)
+        self.dev_tree.column('addr', width=150, anchor='w', stretch=False)
         scroll = ttk.Scrollbar(self.tab_frame, orient='vertical',
                                command=self.dev_tree.yview)
         self.dev_tree.configure(yscrollcommand=scroll.set)
@@ -1210,8 +1200,7 @@ class NetTabs(ttk.Frame):
                     del self.key_to_iid[key]
             for key, v in self.views.items():
                 dev_name = v.partno or (v.addr.rsplit(':', 1)[0] if v.addr else '----')
-                vals = (dev_name, v.addr or '-',
-                        'NET%02d' % (v.slot + 1) if v.slot is not None else '-')
+                vals = (dev_name, v.addr or '-')
                 iid = self.key_to_iid.get(key)
                 if iid is None:
                     iid = self.dev_tree.insert('', 'end', values=vals)
@@ -1247,22 +1236,18 @@ class NetTabs(ttk.Frame):
         """按当前在线连接同步页签：新设备建页签、掉线删页签、重连复用。"""
         if self.freeze_display:
             return
-        clients = self.list_clients_cb()   # [(slot, addr, partno, seq)]
+        clients = self.list_clients_cb()   # [('IP:PORT', PART_NO或None, seq)]
         prev_sel = self.selected_key
 
         # 路由映射覆盖所有在线连接（被去重淘汰的连接也要能收到数据）
-        self.name_to_addr = {}
-        self.addr_to_slot = {}
         self.addr_to_partno = {}
-        for slot, addr, partno, seq in clients:
-            self.name_to_addr['NET%02d' % (slot + 1)] = addr
-            self.addr_to_slot[addr] = slot
+        for addr, partno, seq in clients:
             self.addr_to_partno[addr] = partno
 
-        # 同一 IP 的多个连接 = 同一设备重连换源端口，不能按 IP:PORT 拆成多个页签。
+        # 同一 IP 的多个连接 = 同一设备重连换源端口，不能按 IP:PORT 拆成多个条目。
         # 先按 IP 收集已识别的 PART_NO（部分连接可能识别、部分未识别）。
         ip_partno = {}
-        for slot, addr, partno, seq in clients:
+        for addr, partno, seq in clients:
             if partno:
                 ip = addr.rsplit(':', 1)[0]
                 if ip not in ip_partno or seq > ip_partno[ip][1]:
@@ -1277,17 +1262,17 @@ class NetTabs(ttk.Frame):
 
         # 按设备分组：同一 PART_NO / 同一 IP 只留最新端口（seq 最大）
         by_dev = {}
-        for slot, addr, partno, seq in clients:
+        for addr, partno, seq in clients:
             key = dev_key(addr, partno)
-            if key not in by_dev or seq > by_dev[key][3]:
-                by_dev[key] = (slot, addr, partno, seq)
+            if key not in by_dev or seq > by_dev[key][2]:
+                by_dev[key] = (addr, partno, seq)
 
         self.addr_to_view = {}
         tabs_changed = False
-        for key, (slot, addr, partno, seq) in by_dev.items():
+        for key, (addr, partno, seq) in by_dev.items():
             # 该设备（同 key）在当前所有连接里出现的 addr
             addrs = set()
-            for s2, a2, p2, _ in clients:
+            for a2, p2, _ in clients:
                 if dev_key(a2, p2) == key:
                     addrs.add(a2)
             old_key, view = self._find_reusable(key, addr, partno, addrs)
@@ -1308,13 +1293,13 @@ class NetTabs(ttk.Frame):
             ip = addr.rsplit(':', 1)[0]
             known = ip_partno.get(ip)
             shown_partno = partno or (known[0] if known else None)
-            view.bind_client(addr, slot, shown_partno)
-            # 标题随端口/PART_NO 变化更新（重建时统一刷到 tab 上）
+            view.bind_client(addr, shown_partno)
+            # 标题随端口/PART_NO 变化更新（列表项同步时统一刷）
             if getattr(view, '_tab_title', None) != view.title():
                 view._tab_title = view.title()
                 tabs_changed = True
             # 被去重淘汰的连接也路由到本页签
-            for s2, a2, p2, _ in clients:
+            for a2, p2, _ in clients:
                 if dev_key(a2, p2) == key:
                     self.addr_to_view[a2] = view
 
@@ -1332,14 +1317,12 @@ class NetTabs(ttk.Frame):
         if tabs_changed or self.selected_key != prev_sel:
             self._sync_tree()
 
-    def queue_data(self, name, direction, data):
-        addr = self.name_to_addr.get(name)
+    def queue_data(self, addr, direction, data):
         view = self.addr_to_view.get(addr)
         if view:
             view.queue_data(direction, data)
 
-    def set_params(self, name, rows):
-        addr = self.name_to_addr.get(name)
+    def set_params(self, addr, rows):
         view = self.addr_to_view.get(addr)
         if view:
             view.set_params(rows)
@@ -1860,7 +1843,7 @@ class App:
         # 设备标签页：连接自动建页签、掉线自动删除
         self.net_tabs = NetTabs(
             self.root,
-            send_cb=lambda slot, data: self.tcp.send(slot, data),
+            send_cb=lambda addr, data: self.tcp.send(addr, data),
             list_clients_cb=self.tcp.list_clients,
             hold_scroll_cb=lambda: self.hold_scroll)
         self.net_tabs.pack(fill='both', expand=True, padx=6, pady=(0, 6))
