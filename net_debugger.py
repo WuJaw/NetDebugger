@@ -1106,12 +1106,11 @@ class DeviceView(ttk.Frame):
 
 
 class NetTabs(ttk.Frame):
-    """设备标签栏：多行原生 ttk.Notebook，与串口调试助手页签样式一致。
-    每 PER_ROW 个页签占一行，每行是一个独立的原生 Notebook（内容区压到
-    1px，只显示标签条）；所有行共用一个内容区显示当前选中的 DeviceView。
-    连接自动建页签、掉线自动删除、同 PART_NO 重连复用。"""
+    """设备切换栏：左侧原生 ttk.Treeview 设备列表 + 右侧共用内容区。
+    设备按行排列，有多少台就加多少行（超出一屏自动滚动）；单一选中高亮，
+    原生控件、非自绘。连接自动增行、掉线自动删行、同 PART_NO 重连复用。"""
 
-    PER_ROW = 6   # 每行页签数，超过就自动加行
+    VISIBLE_ROWS = 8   # 列表一屏可见行数，超出滚动
 
     def __init__(self, parent, send_cb, list_clients_cb, hold_scroll_cb=None):
         super().__init__(parent)
@@ -1126,17 +1125,40 @@ class NetTabs(ttk.Frame):
         self.freeze_display = False
         self.selected_key = None
 
-        self._rebuilding = False
-        self.rows = []           # [ttk.Notebook]，每行一个
-        self.key_to_tab = {}     # dev_key -> (row_index, tab_widget)
+        self._syncing = False
+        self.key_to_iid = {}     # dev_key -> Treeview iid
 
-        # 多行标签区：每行一个原生 Notebook，只显示标签条
+        style = ttk.Style(self)
+        style.configure('Dev.Treeview', rowheight=28)
+
+        # 左侧原生设备列表
         self.tab_frame = ttk.Frame(self)
-        self.tab_frame.pack(fill='x', padx=6, pady=(0, 2))
+        self.tab_frame.pack(side='left', fill='y', padx=(6, 4), pady=(0, 6))
+        self.dev_tree = ttk.Treeview(
+            self.tab_frame,
+            columns=('dev', 'addr', 'slot'),
+            show='headings',
+            selectmode='browse',
+            style='Dev.Treeview',
+            height=self.VISIBLE_ROWS,
+        )
+        self.dev_tree.heading('dev', text='设备')
+        self.dev_tree.heading('addr', text='地址')
+        self.dev_tree.heading('slot', text='槽位')
+        self.dev_tree.column('dev', width=108, anchor='w', stretch=False)
+        self.dev_tree.column('addr', width=132, anchor='w', stretch=False)
+        self.dev_tree.column('slot', width=48, anchor='center', stretch=False)
+        scroll = ttk.Scrollbar(self.tab_frame, orient='vertical',
+                               command=self.dev_tree.yview)
+        self.dev_tree.configure(yscrollcommand=scroll.set)
+        self.dev_tree.pack(side='left', fill='y')
+        scroll.pack(side='left', fill='y')
+        self.dev_tree.bind('<<TreeviewSelect>>', self._on_tree_select)
 
-        # 共用的内容区：当前选中的 DeviceView pack 在这里
+        # 右侧共用内容区：当前选中的 DeviceView pack 在这里
         self.content_host = ttk.Frame(self)
-        self.content_host.pack(fill='both', expand=True, padx=6, pady=(0, 6))
+        self.content_host.pack(side='left', fill='both', expand=True,
+                               padx=(2, 6), pady=(0, 6))
 
     def freeze(self):
         """停止服务：冻结标签页，保留最后一屏和所有缓存"""
@@ -1145,34 +1167,20 @@ class NetTabs(ttk.Frame):
     def unfreeze(self):
         self.freeze_display = False
 
-    def _tab_of(self, key):
-        """返回 (row_notebook, tab_widget)；key 不存在返回 (None, None)。"""
-        info = self.key_to_tab.get(key)
-        if not info:
-            return None, None
-        idx, tab = info
-        if idx >= len(self.rows):
-            return None, None
-        return self.rows[idx], tab
-
-    def _on_tab_changed(self, event=None):
-        """用户点击某行页签时同步 selected_key，并把内容区切到该设备。"""
-        if self._rebuilding:
+    def _on_tree_select(self, event=None):
+        """用户点选列表行时同步 selected_key，并把内容区切到该设备。"""
+        if self._syncing:
             return
-        # 找出事件来自哪一行
-        src = event.widget if event else None
-        for row in self.rows:
-            if src is not None and str(row) != str(src):
-                continue
-            cur = row.select()
-            if not cur:
-                continue
-            for key, (idx, tab) in self.key_to_tab.items():
-                if str(tab) == str(cur):
-                    if key != self.selected_key:
-                        self.selected_key = key
-                        self._show_current()
-                    return
+        sel = self.dev_tree.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        for key, k_iid in self.key_to_iid.items():
+            if k_iid == iid:
+                if key != self.selected_key:
+                    self.selected_key = key
+                    self._show_current()
+                break
 
     def _show_current(self):
         """把当前选中的 DeviceView 放到共用内容区顶端，其余隐藏。"""
@@ -1186,55 +1194,39 @@ class NetTabs(ttk.Frame):
             cur.redraw()
 
     def _select_tab(self, key):
-        """切换当前页签并更新选中态（含对应行的 Notebook 高亮）。"""
-        view = self.views.get(key)
-        if view is None:
+        """切换当前设备并同步列表选中态。"""
+        if key not in self.views:
             return
         self.selected_key = key
-        row, tab = self._tab_of(key)
-        if row is not None and tab is not None and str(row.select()) != str(tab):
-            self._rebuilding = True   # 抑制事件，_show_current 统一处理
-            try:
-                row.select(tab)
-            finally:
-                self._rebuilding = False
-        self._show_current()
+        self._sync_tree()
 
-    def _rebuild_rows(self):
-        """按当前设备顺序重建多行标签：每 PER_ROW 个一行，超出自动加行。
-        tab 只放占位 Frame（原生外观），真正的 DeviceView 放在共用内容区。"""
-        self._rebuilding = True
+    def _sync_tree(self):
+        """按当前设备集合同步左侧列表：新增、更新、删除、选中态。"""
+        self._syncing = True
         try:
-            for row in self.rows:
-                row.destroy()
-            self.rows = []
-            self.key_to_tab = {}
-
-            keys = list(self.views.keys())
-            for start in range(0, len(keys), self.PER_ROW):
-                chunk = keys[start:start + self.PER_ROW]
-                row = ttk.Notebook(self.tab_frame, height=1)
-                row.pack(fill='x', side='top', pady=(0, 2))
-                row.bind('<<NotebookTabChanged>>', self._on_tab_changed)
-                self.rows.append(row)
-                for key in chunk:
-                    tab = ttk.Frame(row)
-                    row.add(tab, text=self.views[key].title())
-                    self.key_to_tab[key] = (len(self.rows) - 1, tab)
-
-            # 恢复选中态到对应行的对应 tab
-            if self.selected_key is not None:
-                row, tab = self._tab_of(self.selected_key)
-                if row is not None and tab is not None:
-                    row.select(tab)
+            for key, iid in list(self.key_to_iid.items()):
+                if key not in self.views:
+                    self.dev_tree.delete(iid)
+                    del self.key_to_iid[key]
+            for key, v in self.views.items():
+                dev_name = v.partno or (v.addr.rsplit(':', 1)[0] if v.addr else '----')
+                vals = (dev_name, v.addr or '-',
+                        'NET%02d' % (v.slot + 1) if v.slot is not None else '-')
+                iid = self.key_to_iid.get(key)
+                if iid is None:
+                    iid = self.dev_tree.insert('', 'end', values=vals)
+                    self.key_to_iid[key] = iid
+                elif self.dev_tree.item(iid, 'values') != vals:
+                    self.dev_tree.item(iid, values=vals)
+            sel_iid = self.key_to_iid.get(self.selected_key)
+            if sel_iid:
+                if self.dev_tree.selection() != (sel_iid,):
+                    self.dev_tree.selection_set(sel_iid)
+                    self.dev_tree.see(sel_iid)
+            elif self.dev_tree.selection():
+                self.dev_tree.selection_remove(*self.dev_tree.selection())
         finally:
-            # row.add()/select() 产生的 <<NotebookTabChanged>> 事件排队到事件循环，
-            # 若此处立刻清标志，事件处理时会误把最后一行当成用户点击。
-            # 延迟到 after_idle，让排队事件在抑制期内先被消费掉。
-            self.after_idle(self._end_rebuild)
-
-    def _end_rebuild(self):
-        self._rebuilding = False
+            self._syncing = False
         self._show_current()
 
     def _find_reusable(self, key, addr, partno, addrs):
@@ -1330,7 +1322,6 @@ class NetTabs(ttk.Frame):
         for key in list(self.views):
             if key not in by_dev:
                 view = self.views.pop(key)
-                self.key_to_tab.pop(key, None)
                 view.destroy()
                 if self.selected_key == key:
                     self.selected_key = None
@@ -1338,11 +1329,8 @@ class NetTabs(ttk.Frame):
 
         if self.selected_key is None and self.views:
             self.selected_key = next(iter(self.views))
-        if tabs_changed:
-            # 设备集合/标题变化 → 按 PER_ROW 重建全部行（新增/减少行数）
-            self._rebuild_rows()
-        elif self.selected_key != prev_sel:
-            self._select_tab(self.selected_key)
+        if tabs_changed or self.selected_key != prev_sel:
+            self._sync_tree()
 
     def queue_data(self, name, direction, data):
         addr = self.name_to_addr.get(name)
