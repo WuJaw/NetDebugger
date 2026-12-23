@@ -1784,7 +1784,7 @@ class BleParamWindow:
 class App:
     def __init__(self, root):
         self.root = root
-        self.root.title('网络调试助手  |  TCP Server x32')
+        self._last_title = ''
         # 窗口按屏幕自适应：不超过工作区，留出任务栏余量并居中。
         # 避免低分辨率屏上底部发送区被挤出窗口。
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
@@ -1799,6 +1799,7 @@ class App:
         self.hold_scroll = False  # 保持滚动位置勾选状态
         self.tcp = TCPServer('0.0.0.0', DEFAULT_TCP_PORT, self.q, self.log_mgr,
                              hb_enabled_cb=lambda: self.hb_enabled)
+        self._update_title()
         self._build_ui()
         self.root.protocol('WM_DELETE_WINDOW', self._on_close)
         self.root.after(UI_POLL_MS, self._poll)
@@ -1952,7 +1953,17 @@ class App:
                 self._write_sys(msg[1])
         self.net_tabs.sync_clients()
         self.net_tabs.flush_display()
+        self._update_title()
         self.root.after(UI_POLL_MS, self._poll)
+
+    def _update_title(self):
+        """标题栏实时显示当前 TCP 连接数。"""
+        with self.tcp.lock:
+            n = len(self.tcp.clients)
+        title = '网络调试助手  |  TCP Server x%d' % n
+        if title != self._last_title:
+            self._last_title = title
+            self.root.title(title)
 
     def _on_close(self):
         if not messagebox.askokcancel('退出', '退出将断开所有连接，日志已自动保存。继续？'):
