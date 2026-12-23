@@ -2,7 +2,7 @@
 """
 网络调试助手（独立版）
 ========================================
-- TCP Server : 32 路设备主动连入（槽位 NET01~NET32）
+- TCP Server : 最多 512 路设备主动连入（槽位 NET01~NET512）
 - UI         : 单页 + 下拉框选已连设备（IP:端口），显示/发送都针对选中设备
 - 日志       : 每设备每小时一个文件，按 日期/小时 分文件夹 logs/20261207/10/91400022_20261207_10.log，缓冲写入 + 每秒 flush
 - UI         : tkinter（标准库，零额外依赖）
@@ -48,7 +48,7 @@ def _set_window_icon(win):
 # ==================== 配置 ====================
 VERSION = '1.0.0'
 
-MAX_TCP_CLIENTS   = 32
+MAX_TCP_CLIENTS   = 512
 LOG_DIR           = 'logs'
 FLUSH_INTERVAL    = 1.0     # 日志刷盘周期（秒）
 UI_POLL_MS        = 100     # UI 刷新周期（毫秒）
@@ -804,7 +804,7 @@ def port_has_listener(host, port):
 
 # ==================== TCP 服务端 ====================
 class TCPServer:
-    """阻塞式 socket + 每连接一线程；槽位 0~31 对应 NET01~NET32"""
+    """阻塞式 socket + 每连接一线程；槽位 0~(MAX_TCP_CLIENTS-1) 对应 NET01~NETxxx"""
 
     def __init__(self, host, port, ui_q, log_mgr, hb_enabled_cb=None):
         self.host = host
@@ -873,7 +873,7 @@ class TCPServer:
             slot = self._alloc_slot()
             if slot is None:
                 try:
-                    conn.sendall(b'BUSY: max 32 clients\r\n')
+                    conn.sendall(('BUSY: max %d clients\r\n' % MAX_TCP_CLIENTS).encode('ascii'))
                 except OSError:
                     pass
                 conn.close()
