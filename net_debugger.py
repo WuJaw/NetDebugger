@@ -17,6 +17,7 @@ import time
 import socket
 import struct
 import ipaddress
+import json
 import subprocess
 import threading
 import queue
@@ -391,7 +392,73 @@ def get_local_ips():
                 ips.append(ip)
     except Exception:
         pass
+    # 代理 TUN / APIPA 地址排到物理网卡之后，避免「（主）」标到虚拟网卡上
+    ips.sort(key=lambda ip: 1 if ip.startswith(('198.18.', '169.254.', '127.')) else 0)
     return ips
+
+
+# 本机网卡分类：LAN（有线）/ WLAN（无线）/ VIRTUAL（虚拟、蓝牙、TUN 等）
+NIC_TAG = {'LAN': '[LAN]', 'WLAN': '[WLAN]', 'VIRTUAL': '[虚拟]'}
+NIC_COLOR = {'LAN': '#008000', 'WLAN': '#0066cc', 'VIRTUAL': '#888888'}
+_VIRTUAL_NAME_HINTS = ('vmware', 'virtual', 'virtualbox', 'vbox', 'tap-', 'tun',
+                       'hyper-v', 'meta', '蓝牙', 'bluetooth', 'loopback', '环回',
+                       '代理', 'wan miniport', 'wi-fi direct')
+_WLAN_NAME_HINTS = ('wlan', 'wi-fi', 'wifi', 'wireless', '无线')
+
+
+def classify_nic(name, itype, mac, ip):
+    """按接口类型/名称/MAC 把本机 IP 归到 LAN / WLAN / VIRTUAL。"""
+    low = (name or '').lower()
+    mac_u = (mac or '').upper()
+    if any(h in low for h in _VIRTUAL_NAME_HINTS):
+        return 'VIRTUAL'
+    if mac_u.startswith('00-50-56'):     # VMware OUI
+        return 'VIRTUAL'
+    try:
+        if int(itype) in (9, 53, 131):    # Loopback / TUN / 其它虚拟介质
+            return 'VIRTUAL'
+    except (TypeError, ValueError):
+        pass
+    try:
+        if int(itype) in (71, 105):       # Wireless80211 / WirelessWAN
+            return 'WLAN'
+    except (TypeError, ValueError):
+        pass
+    if any(h in low for h in _WLAN_NAME_HINTS):
+        return 'WLAN'
+    if ip.startswith(('198.18.', '169.254.', '127.')):
+        return 'VIRTUAL'
+    return 'LAN'
+
+
+_PS_NIC_CMD = (
+    "Get-NetAdapter | ForEach-Object { $a = $_; Get-NetIPAddress "
+    "-InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
+    "ForEach-Object { [PSCustomObject]@{ IP=$_.IPAddress; Name=$a.Name; "
+    "Type=[int]$a.InterfaceType; MAC=$a.MacAddress } } } | ConvertTo-Json -Compress"
+)
+
+
+def get_local_ip_types():
+    """返回 {ip: 'LAN'|'WLAN'|'VIRTUAL'}；非 Windows 或查询失败返回空 dict。"""
+    if sys.platform != 'win32':
+        return {}
+    try:
+        raw = _run_cmd(['powershell', '-NoProfile', '-Command', _PS_NIC_CMD], timeout=8)
+        if not raw.strip():
+            return {}
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data = [data]
+        out = {}
+        for item in data:
+            ip = str(item.get('IP', ''))
+            if ip:
+                out[ip] = classify_nic(item.get('Name', ''), item.get('Type'),
+                                       item.get('MAC', ''), ip)
+        return out
+    except Exception:
+        return {}
 
 
 # ==================== 局域网 IP 扫描 ====================
@@ -1820,8 +1887,11 @@ class App:
         ttk.Label(bar, text='绑定网卡:').pack(side='left')
         self.bind_var = tk.StringVar(value='0.0.0.0（全部网卡）')
         self.bind_combo = ttk.Combobox(bar, textvariable=self.bind_var,
-                                       state='readonly', width=22)
-        self.bind_combo.pack(side='left', padx=(2, 6))
+                                       state='readonly', width=29)
+        self.bind_combo.pack(side='left', padx=(2, 2))
+        self.bind_combo.bind('<<ComboboxSelected>>', self._apply_bind_color)
+        self.bind_dot = tk.Label(bar, text='●', foreground='#000000')
+        self.bind_dot.pack(side='left', padx=(0, 6))
         ttk.Checkbutton(bar, text='回复心跳', variable=self.hb_var,
                         command=self._on_hb_toggle).pack(side='left', padx=(8, 2))
         self.hold_var = tk.BooleanVar(value=False)
@@ -1832,13 +1902,6 @@ class App:
         self.snap_btn = ttk.Button(bar, text='截图', width=6,
                                    command=self._on_screenshot)
         self.snap_btn.pack(side='right', padx=(4, 0))
-
-        # 第二行：本机 IP 清单
-        ipbar = ttk.Frame(self.root)
-        ipbar.pack(fill='x', padx=6, pady=(0, 6))
-        ttk.Label(ipbar, text='本机 IP:').pack(side='left')
-        self.ip_label = ttk.Label(ipbar, text='', foreground='#0066cc')
-        self.ip_label.pack(side='left')
         self._refresh_ips()
 
         # 设备标签页：连接自动建页签、掉线自动删除
@@ -1900,7 +1963,7 @@ class App:
                 messagebox.showerror('错误', '端口必须是数字')
                 return
             self.tcp.port = port
-            self.tcp.host = self.bind_var.get().split('（')[0]
+            self.tcp.host = self._parse_bind_ip(self.bind_var.get())
             ok, err = self.tcp.start()
             if ok:
                 self.net_tabs.unfreeze()   # 重新启动，恢复正常同步
@@ -1908,19 +1971,42 @@ class App:
             else:
                 messagebox.showerror('错误', err, parent=self.root)
 
+    @staticmethod
+    def _parse_bind_ip(text):
+        """从下拉选项里提取 IP；无 IP（如全部网卡）返回 0.0.0.0。"""
+        m = re.search(r'\d+\.\d+\.\d+\.\d+', text or '')
+        return m.group(0) if m else '0.0.0.0'
+
+    def _apply_bind_color(self, event=None):
+        """按当前绑定网卡类型给下拉框文字和指示点着色。"""
+        ip = self._parse_bind_ip(self.bind_var.get())
+        kind = getattr(self, '_ip_types', {}).get(ip)
+        color = NIC_COLOR.get(kind)
+        try:
+            self.bind_combo.configure(foreground=color or '#000000')
+            self.bind_dot.configure(foreground=color or '#000000')
+        except tk.TclError:
+            pass
+
     def _refresh_ips(self):
         ips = get_local_ips()
-        if ips:
-            parts = ['%s%s' % (ip, '（主）' if i == 0 else '') for i, ip in enumerate(ips)]
-            self.ip_label.configure(text='   '.join(parts))
-        else:
-            self.ip_label.configure(text='未检测到网卡 IP')
-        options = ['0.0.0.0（全部网卡）'] + [
-            '%s%s' % (ip, '（主）' if i == 0 else '') for i, ip in enumerate(ips)]
-        cur = self.bind_var.get()
+        self._ip_types = get_local_ip_types()
+        order = {'LAN': 0, 'WLAN': 1, 'VIRTUAL': 2}
+
+        def kind_of(ip):
+            k = self._ip_types.get(ip)
+            return k if k is not None else (
+                'VIRTUAL' if ip.startswith(('198.18.', '169.254.', '127.')) else 'LAN')
+
+        ips.sort(key=lambda ip: order[kind_of(ip)])
+        options = ['0.0.0.0（全部网卡）']
+        for i, ip in enumerate(ips):
+            options.append('%s %s%s' % (NIC_TAG[kind_of(ip)], ip, '（主）' if i == 0 else ''))
+        cur_ip = self._parse_bind_ip(self.bind_var.get())
         self.bind_combo['values'] = options
-        if not any(o.startswith(cur.split('（')[0]) for o in options):
+        if not any(self._parse_bind_ip(o) == cur_ip for o in options):
             self.bind_var.set(options[0])
+        self._apply_bind_color()
 
     def _write_sys(self, msg):
         """系统消息写入 logs/日期/小时/system.log（界面不再显示）"""
