@@ -22,6 +22,9 @@ import subprocess
 import threading
 import queue
 import datetime
+import tempfile
+import urllib.request
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext
@@ -48,6 +51,15 @@ def _set_window_icon(win):
 
 # ==================== 配置 ====================
 VERSION = '1.0.1'
+
+# ---- 自动更新配置（参考 LogAnalyzer / SerialDebugger）----
+# 发布新版：在 GitHub 仓库建 Release，tag 用 v<版本号>，把 NetDebugger.exe 作为附件上传。
+UPDATE_REPO = 'WuJaw/NetDebugger'
+UPDATE_API = 'https://api.github.com/repos/%s/releases/latest' % UPDATE_REPO
+UPDATE_MIRRORS = (
+    'https://gh-proxy.com/',
+    'https://ghfast.top/',
+)
 
 MAX_TCP_CLIENTS   = 512   # 资源保护上限（非槽位），设备按 IP:PORT 标识
 LOG_DIR           = 'logs'
@@ -1848,6 +1860,191 @@ class BleParamWindow:
             pass
 
 
+# ==================== 自动更新（GitHub Releases） ====================
+def _ver_key(s):
+    """'v1.2' / '1.2.0' / 'V01.03' → 可比较整数元组；末尾 0 视为同版本。"""
+    nums = [int(x) for x in re.findall(r'\d+', str(s or ''))]
+    while len(nums) > 1 and nums[-1] == 0:
+        nums.pop()
+    return tuple(nums) if nums else (0,)
+
+
+def check_update(timeout=15):
+    """查询最新 Release。返回 dict(tag,url,size,notes,newer)；newer=远端版本>本地。"""
+    req = urllib.request.Request(UPDATE_API, headers={
+        'User-Agent': 'NetDebugger/%s' % VERSION,
+        'Accept': 'application/vnd.github+json',
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode('utf-8'))
+    assets = data.get('assets') or []
+    exes = [a for a in assets
+            if str(a.get('name', '')).lower().endswith('.exe')
+            and '.update.exe' not in str(a.get('name', '')).lower()]
+    if not exes:
+        raise ValueError('最新 Release 里没有 .exe 附件。')
+    exes.sort(key=lambda a: ('netdebugger' not in str(a.get('name', '')).lower(),
+                             str(a.get('name', ''))))
+    a = exes[0]
+    tag = str(data.get('tag_name') or '')
+    return dict(tag=tag, name=a.get('name', ''), url=a['browser_download_url'],
+                size=int(a.get('size') or 0),
+                notes=str(data.get('body') or '')[:400],
+                newer=_ver_key(tag) > _ver_key(VERSION))
+
+
+def _valid_exe(path, expect_size):
+    """校验 PE(MZ 头) + 大小，防止镜像返回错误页被当成新版本。"""
+    if not os.path.isfile(path):
+        return False
+    if expect_size and os.path.getsize(path) != expect_size:
+        return False
+    try:
+        with open(path, 'rb') as f:
+            return f.read(2) == b'MZ'
+    except OSError:
+        return False
+
+
+def download_update(url, dest, progress=None, timeout=60, expect_size=0, status=None):
+    """多源下载：国内镜像依次尝试，最后回退 GitHub 原地址；校验 MZ 头 + 大小。"""
+    tmp = dest + '.part'
+    urls = [(m + url, m.rstrip('/')) for m in UPDATE_MIRRORS]
+    urls.append((url, 'GitHub'))
+    last_err = None
+    for u, label in urls:
+        if status:
+            status('正在从 %s 下载…' % label)
+        if progress:
+            progress(0, expect_size)
+        try:
+            req = urllib.request.Request(u, headers={
+                'User-Agent': 'NetDebugger/%s' % VERSION})
+            with urllib.request.urlopen(req, timeout=timeout) as r, open(tmp, 'wb') as f:
+                total = int(r.headers.get('Content-Length') or 0) or expect_size
+                done = 0
+                while True:
+                    chunk = r.read(64 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    if progress:
+                        progress(done, total)
+            if not _valid_exe(tmp, expect_size):
+                raise ValueError('下载内容不是有效的 exe（镜像可能返回错误页或旧文件）')
+            os.replace(tmp, dest)
+            if status:
+                status('下载完成（来源：%s）' % label)
+            return done
+        except Exception as e:
+            last_err = e
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+    raise RuntimeError('所有下载源均失败，最后一次错误：%s' % last_err)
+
+
+def _write_update_bat(exe_path, new_path, pid, version=None):
+    """自替换脚本：等旧 exe 可独占 → 移为历史备份 → 新 exe 就位 → 重启 → 删自身。"""
+    ver = version or VERSION
+    tmpdir = tempfile.gettempdir()
+    bat = os.path.join(tmpdir, '_netdebugger_update_%d.bat' % pid)
+    exe_dir = os.path.dirname(exe_path).replace('\\', '/')
+    log = '%s/netdebugger_update_error.log' % tmpdir.replace('\\', '/')
+    lines = [
+        '@echo off',
+        'set "OLD=%s"' % exe_path,
+        'set "NEW=%s"' % new_path,
+        'set "BASE=%s/NetDebugger.v%s.exe.bak"' % (exe_dir, ver),
+        'set "LOG=%s"' % log,
+        'set "BAK=%BASE%"',
+        'if not exist "%BAK%" goto wait',
+        'set /a N=0',
+        ':next',
+        'set /a N+=1',
+        'set "BAK=%BASE%.%N%"',
+        'if exist "%BAK%" if %N% LSS 99 goto next',
+        ':wait',
+        'set /a TRY=0',
+        ':waitloop',
+        'move /Y "%OLD%" "%BAK%" >nul 2>nul',
+        'if not errorlevel 1 goto install',
+        'set /a TRY+=1',
+        'if %TRY% GTR 90 goto giveup',
+        'ping -n 2 127.0.0.1 >nul',
+        'goto waitloop',
+        ':install',
+        'move /Y "%NEW%" "%OLD%" >nul 2>nul',
+        'if not errorlevel 1 goto done',
+        'move /Y "%BAK%" "%OLD%" >nul 2>nul',
+        'echo move NEW to OLD failed, rolled back at %DATE% %TIME% > "%LOG%"',
+        'del "%~f0"',
+        'exit /b 1',
+        ':done',
+        'start "" "%OLD%"',
+        'del "%~f0"',
+        'exit /b 0',
+        ':giveup',
+        'echo old exe still locked after timeout at %DATE% %TIME% > "%LOG%"',
+        'del "%~f0"',
+        'exit /b 1',
+    ]
+    with open(bat, 'w', encoding='ascii', newline='\r\n') as f:
+        f.write('\r\n'.join(lines) + '\r\n')
+    return bat
+
+
+def apply_update(new_path):
+    """启动自替换脚本并关闭当前进程。源码模式不支持，抛异常。"""
+    if not getattr(sys, 'frozen', False):
+        raise ValueError('源码运行模式不支持自动替换自身，请用打包后的 exe 更新。')
+    exe = os.path.abspath(sys.executable)
+    bat = _write_update_bat(exe, os.path.abspath(new_path), os.getpid(), VERSION)
+    subprocess.Popen(['cmd', '/c', bat],
+                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    return bat
+
+
+class _Tooltip:
+    """轻量悬浮提示：鼠标停在控件上 0.5 秒后显示一行说明。"""
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self.tip = None
+        self._after = None
+        widget.bind('<Enter>', self._on_enter)
+        widget.bind('<Leave>', self._on_leave)
+        widget.tooltip = self
+
+    def set_text(self, text):
+        self.text = text
+
+    def _on_enter(self, event):
+        self._after = self.widget.after(500, self._show)
+
+    def _show(self):
+        if self.tip or not self.widget.winfo_exists():
+            return
+        x = self.widget.winfo_rootx() + 10
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self.tip = tk.Toplevel(self.widget)
+        self.tip.wm_overrideredirect(True)
+        self.tip.wm_geometry('+%d+%d' % (x, y))
+        tk.Label(self.tip, text=self.text, bg='#ffffe0', relief='solid',
+                 borderwidth=1, font=('Tahoma', 8)).pack(ipadx=4, ipady=2)
+
+    def _on_leave(self, event):
+        if self._after:
+            self.widget.after_cancel(self._after)
+            self._after = None
+        if self.tip:
+            self.tip.destroy()
+            self.tip = None
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1859,7 +2056,8 @@ class App:
         win_h = min(860, max(560, sh - 100))
         x = max(0, (sw - win_w) // 2)
         y = max(0, (sh - win_h) // 2)
-        self.root.geometry('%dx%d+%d+%d' % (win_w, win_h, x, y))
+        geom = '%dx%d+%d+%d' % (win_w, win_h, x, y)
+        self.root.geometry(geom)
         self.q = queue.Queue()
         self.log_mgr = LogManager(LOG_DIR)
         self.hb_enabled = False   # 回复心跳勾选状态（普通 bool，供网络线程安全读取）
@@ -1870,38 +2068,54 @@ class App:
         self._build_ui()
         self.root.protocol('WM_DELETE_WINDOW', self._on_close)
         self.root.after(UI_POLL_MS, self._poll)
+        # 隐藏构建过程（含网卡查询），布局算完后一次性以最终尺寸显示，避免先闪小窗再放大
+        self.root.update_idletasks()
+        self.root.deiconify()
+        self.root.geometry(geom)
 
     def _build_ui(self):
-        # 顶部全局栏
+        # 顶部全局栏：左起依次排布，相邻控件间距统一 GAP
         bar = ttk.Frame(self.root)
         bar.pack(fill='x', padx=6, pady=6)
-        ttk.Label(bar, text='TCP 端口:').pack(side='left')
-        self.port_var = tk.StringVar(value=str(DEFAULT_TCP_PORT))
-        ttk.Entry(bar, textvariable=self.port_var, width=7).pack(side='left', padx=(2, 6))
-        self.tcp_btn = ttk.Button(bar, text='启动服务', command=self._toggle_tcp, width=11)
-        self.tcp_btn.pack(side='left')
+        GAP = 6
+
         self.hb_var = tk.BooleanVar(value=False)
-        ttk.Button(bar, text='刷新IP', command=self._refresh_ips, width=8).pack(side='left', padx=6)
-        ttk.Button(bar, text='扫描IP', command=self._open_ip_scanner,
-                   width=8).pack(side='left', padx=(0, 6))
+        ttk.Button(bar, text='刷新IP', command=self._refresh_ips, width=6).pack(
+            side='left', padx=(0, GAP))
+
         ttk.Label(bar, text='绑定网卡:').pack(side='left')
         self.bind_var = tk.StringVar(value='0.0.0.0（全部网卡）')
         self.bind_combo = ttk.Combobox(bar, textvariable=self.bind_var,
-                                       state='readonly', width=29)
-        self.bind_combo.pack(side='left', padx=(2, 2))
+                                       state='readonly', width=22)
+        self.bind_combo.pack(side='left', padx=(2, GAP))
         self.bind_combo.bind('<<ComboboxSelected>>', self._apply_bind_color)
-        self.bind_dot = tk.Label(bar, text='●', foreground='#000000')
-        self.bind_dot.pack(side='left', padx=(0, 6))
-        ttk.Checkbutton(bar, text='回复心跳', variable=self.hb_var,
-                        command=self._on_hb_toggle).pack(side='left', padx=(8, 2))
-        self.hold_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(bar, text='保持滚动位置', variable=self.hold_var,
-                        command=self._on_hold_toggle).pack(side='left', padx=(8, 2))
 
-        # 右上角：截图按钮（截取整个窗口放剪贴板）
+        ttk.Label(bar, text='TCP 端口:').pack(side='left')
+        self.port_var = tk.StringVar(value=str(DEFAULT_TCP_PORT))
+        ttk.Entry(bar, textvariable=self.port_var, width=7).pack(side='left', padx=(2, GAP))
+        self.tcp_btn = ttk.Button(bar, text='启动服务', command=self._toggle_tcp, width=11)
+        self.tcp_btn.pack(side='left', padx=(0, GAP))
+        ttk.Button(bar, text='扫描IP', command=self._open_ip_scanner,
+                   width=6).pack(side='left', padx=(0, GAP))
+
+        self.hold_var = tk.BooleanVar(value=False)
+        style = ttk.Style()
+        style.configure('HoldOff.TButton', foreground='#555555')
+        style.configure('HoldOn.TButton', foreground='#0066cc')
+        self.hold_btn = ttk.Button(bar, text='锁滚', width=6,
+                                   style='HoldOff.TButton',
+                                   command=self._on_hold_toggle)
+        self.hold_btn.pack(side='left', padx=(0, GAP))
+        _Tooltip(self.hold_btn, '保持滚动位置：已关闭（点击开启）')
         self.snap_btn = ttk.Button(bar, text='截图', width=6,
                                    command=self._on_screenshot)
-        self.snap_btn.pack(side='right', padx=(4, 0))
+        self.snap_btn.pack(side='left', padx=(0, GAP))
+        ttk.Button(bar, text='版本记录', width=10,
+                   command=self.on_version_history).pack(side='left', padx=(0, GAP))
+        self.btn_update = ttk.Button(bar, text='检查更新', width=10,
+                                     command=self.on_update)
+        self.btn_update.pack(side='left')
+        self._updating = False
         self._refresh_ips()
 
         # 设备标签页：连接自动建页签、掉线自动删除
@@ -1917,6 +2131,8 @@ class App:
         quick_bar.pack(fill='x', padx=6, pady=(2, 6))
         ttk.Button(quick_bar, text='BLE 参数', width=12,
                    command=self._open_ble_params).pack(side='left')
+        ttk.Checkbutton(quick_bar, text='回复心跳', variable=self.hb_var,
+                        command=self._on_hb_toggle).pack(side='left', padx=(8, 2))
         self.ble_win = None   # 参数窗口单实例
 
     def _open_ip_scanner(self):
@@ -1940,8 +2156,90 @@ class App:
         self.q.put(('sys', '回复心跳已%s' % ('开启' if self.hb_enabled else '关闭')))
 
     def _on_hold_toggle(self):
-        self.hold_scroll = bool(self.hold_var.get())
+        self.hold_scroll = not self.hold_scroll
+        self.hold_var.set(self.hold_scroll)
+        self.hold_btn.configure(style='HoldOn.TButton' if self.hold_scroll else 'HoldOff.TButton')
+        self.hold_btn.tooltip.set_text('保持滚动位置：%s（点击%s）' % (
+            '已开启' if self.hold_scroll else '已关闭',
+            '关闭' if self.hold_scroll else '开启'))
         self.q.put(('sys', '保持滚动位置已%s' % ('开启' if self.hold_scroll else '关闭')))
+
+    # ---- 版本记录 / 检查更新 ----
+    def on_version_history(self):
+        """弹窗显示版本记录。"""
+        text = (
+            'NetDebugger 版本记录\n'
+            '────────────────────────\n'
+            'V1.0.0  基础版本：TCP Server、设备页签显示/发送、\n'
+            '        回复心跳、BLE 参数、IP 扫描\n'
+            'V1.0.1  左侧设备列表改为原生 Treeview（无槽位，按\n'
+            '        IP:PORT 标识）；最大连接 512；标题栏显示\n'
+            '        版本与实时连接数；绑定网卡下拉区分\n'
+            '        LAN/WLAN/虚拟并标色；回复心跳移至 BLE 参数\n'
+            '        右侧；启动不再闪小窗；新增检查更新与版本记录\n'
+        )
+        messagebox.showinfo('版本记录', text, parent=self.root)
+
+    def on_update(self):
+        if self._updating:
+            return
+        self._updating = True
+        self.btn_update.configure(state='disabled')
+        threading.Thread(target=self._update_worker, daemon=True).start()
+
+    def _update_worker(self):
+        try:
+            self.q.put(('update_ck', check_update()))
+        except urllib.error.HTTPError as e:
+            self.q.put(('update_err',
+                        '检查失败：GitHub 返回 HTTP %s。若该仓库还没有 Release，先按发布步骤建一个。' % e.code))
+        except Exception as e:
+            self.q.put(('update_err', '检查更新失败：%s' % e))
+
+    def _dl_worker(self, url, path, size=0):
+        try:
+            n = download_update(url, path, expect_size=size)
+            self.q.put(('update_dl_done', path, n))
+        except Exception as e:
+            self.q.put(('update_err', '下载失败：%s' % e))
+
+    def _apply_update_ck(self, info):
+        if not info['newer']:
+            self._updating = False
+            self.btn_update.configure(state='normal')
+            messagebox.showinfo('检查更新',
+                                '已是最新版本 v%s（远端 %s）。' % (VERSION, info['tag']),
+                                parent=self.root)
+            return
+        mb = '发现新版本 %s（当前 v%s），是否下载并更新？\n\n附件：%s（%.1f MB）' % (
+            info['tag'], VERSION, info['name'], info['size'] / 1048576.0)
+        if info['notes']:
+            mb += '\n\n更新说明：\n%s' % info['notes']
+        if not messagebox.askyesno('检查更新', mb, parent=self.root):
+            self._updating = False
+            self.btn_update.configure(state='normal')
+            return
+        dest = os.path.join(os.path.dirname(os.path.abspath(sys.executable)),
+                            '%s.update.exe' % info['name'])
+        threading.Thread(target=self._dl_worker,
+                         args=(info['url'], dest, info['size']), daemon=True).start()
+
+    def _apply_update_done(self, path, n):
+        try:
+            apply_update(path)
+        except Exception as e:
+            self._updating = False
+            self.btn_update.configure(state='normal')
+            messagebox.showerror('更新失败', str(e), parent=self.root)
+            return
+        self.tcp.stop()
+        self.log_mgr.shutdown()
+        self.root.destroy()
+
+    def _apply_update_err(self, msg):
+        self._updating = False
+        self.btn_update.configure(state='normal')
+        messagebox.showerror('检查更新', msg, parent=self.root)
 
     def _on_screenshot(self):
         """截取整个窗口放入剪贴板，可直接 Ctrl+V 粘贴"""
@@ -1978,13 +2276,12 @@ class App:
         return m.group(0) if m else '0.0.0.0'
 
     def _apply_bind_color(self, event=None):
-        """按当前绑定网卡类型给下拉框文字和指示点着色。"""
+        """按当前绑定网卡类型给下拉框文字着色。"""
         ip = self._parse_bind_ip(self.bind_var.get())
         kind = getattr(self, '_ip_types', {}).get(ip)
         color = NIC_COLOR.get(kind)
         try:
             self.bind_combo.configure(foreground=color or '#000000')
-            self.bind_dot.configure(foreground=color or '#000000')
         except tk.TclError:
             pass
 
@@ -2037,6 +2334,12 @@ class App:
                 self.net_tabs.set_params(name, rows)
             elif kind == 'sys':
                 self._write_sys(msg[1])
+            elif kind == 'update_ck':
+                self._apply_update_ck(msg[1])
+            elif kind == 'update_dl_done':
+                self._apply_update_done(msg[1], msg[2])
+            elif kind == 'update_err':
+                self._apply_update_err(msg[1])
         self.net_tabs.sync_clients()
         self.net_tabs.flush_display()
         self._update_title()
@@ -2077,6 +2380,7 @@ def _enable_dpi_awareness():
 if __name__ == '__main__':
     _enable_dpi_awareness()
     root = tk.Tk()
+    root.withdraw()   # 先隐藏，等 App 构建完再显示
     try:
         root.iconbitmap(_res_path('app.ico'))
     except Exception:
